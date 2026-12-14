@@ -75,8 +75,11 @@ v0.9.0 的 Rust 生产解析器和 Node 探针共用 `test/fixtures/usage-multi.
 ## 构建 Windows 安装包
 
 ```powershell
-npm run desktop:build
+# PowerShell 7，在仓库根目录执行
+./scripts/package-windows.ps1
 ```
+
+脚本检查版本一致性，调用 Tauri 构建，核对主程序和 NSIS 安装包的 Windows 版本资源，并在安装包旁写入 SHA-256 文件。`-VerifyOnly` 跳过编译，核对已有产物并重新生成校验文件。
 
 构建结果：
 
@@ -86,6 +89,20 @@ src-tauri/target/release/bundle/nsis/Codex Account Hub_<version>_x64-setup.exe
 ```
 
 NSIS 使用当前用户安装模式，不需要管理员权限。
+
+## Windows 签名与发布
+
+需要签名时，在受信任的 Windows 构建机上配置当前用户证书存储中的代码签名证书与私钥。按 [Tauri Windows 签名文档](https://v2.tauri.app/distribute/sign/windows/) 设置证书指纹和证书提供商的 HTTPS 时间戳地址。脚本不导入、导出或上传私钥。
+
+```powershell
+./scripts/package-windows.ps1 -Sign -Thumbprint $env:HUB_SIGN_THUMBPRINT -TimestampUrl $env:HUB_TIMESTAMP_URL
+```
+
+签名模式要求主程序和安装包均有匹配指纹的有效签名和时间戳，校验失败时中止。默认构建不签名。签名会改变文件摘要，发布时须使用同一次构建的安装包和校验文件。
+
+`.github/workflows/windows.yml` 在 PR、main 推送、版本标签和手动触发时执行 Windows 测试。CI 用模拟 IPC 和 Edge 跑完整界面回归，构建后在干净的托管运行器上执行静默安装、版本检查和卸载。本地构建脚本不会安装或卸载应用。依赖真实 Codex 安装的三项 Rust 检查单独执行。
+
+仅推送与项目版本完全相符的 `vX.Y.Z` 标签才会准备未发布的 GitHub Release 草稿。构建任务只读，草稿任务有仓库内容写入权限。草稿默认带未签名安装包和校验值。如需签名发布，先替换两份草稿附件并同步修改说明，再进行人工验收和发布。客户端只在点击时调用 [GitHub 最新正式版接口](https://docs.github.com/en/rest/releases/releases#get-the-latest-release)，不接受响应中的下载地址。
 
 ## App Server 协议探针
 
@@ -108,10 +125,15 @@ src/
   App.tsx                 React 界面与 Tauri IPC 调用
   styles.css              深浅主题与组件样式
   types.ts                前后端共享数据类型
+  organize.ts             过滤、排序、历史裁剪和稳定版本比较
+  useOrganizer.ts         分组、历史记录及本地持久化
+  Panels.tsx              设置、分组管理和趋势图
+  Updates.tsx             按需检查版本及打开固定发布页
   core/                   Node 协议探针核心
 
 src-tauri/src/
   app_server.rs           Codex App Server JSON-RPC
+  quota.rs                多组额度、窗口与模型映射
   runtime.rs              Codex 与 Codex Home 发现
   vault.rs                DPAPI 账号保险库与安全切换
   login.rs                登录生命周期与取消
@@ -130,7 +152,7 @@ src-tauri/src/
 2. 运行全部测试和生产构建。
 3. 确认源码与 Git 历史中不存在真实邮箱、JWT、OAuth token、auth.json 或 DPAPI 密文。
 4. 构建 NSIS 安装包。
-5. 创建对应 Git tag 和 GitHub Release。
-6. 上传安装包，并注明尚未代码签名时可能出现的 SmartScreen 提示。
+5. 在测试机验证升级、安装卸载、登录切换和通知。确认使用测试账号并事先保存任务。
+6. 推送对应版本标签后检查草稿，确认签名状态、附件及 SHA-256，再决定是否公开发布。
 
 架构和安全边界分别见 [ARCHITECTURE.md](ARCHITECTURE.md) 与 [../SECURITY.md](../SECURITY.md)。

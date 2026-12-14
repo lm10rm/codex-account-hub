@@ -24,3 +24,9 @@ switch-backups/
 .vscode/
 .DS_Store
 Thumbs.db
+
+# Code signing material
+*.pfx
+*.p12
+*.key
+*.pem

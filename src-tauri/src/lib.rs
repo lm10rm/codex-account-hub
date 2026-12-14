@@ -293,6 +293,19 @@ fn update_tray_current_account(
 }
 
 #[tauri::command]
+fn open_release_page() -> Result<(), String> {
+    // Never use a URL from IPC or a network response as a launch target.
+    let explorer =
+        std::path::PathBuf::from(std::env::var_os("SystemRoot").ok_or("无法定位系统目录")?)
+            .join("explorer.exe");
+    std::process::Command::new(explorer)
+        .arg("https://github.com/lm10rm/codex-account-hub/releases/latest")
+        .spawn()
+        .map(|_| ())
+        .map_err(|_| "无法打开项目发布页".to_string())
+}
+
+#[tauri::command]
 fn notify_quota(app: tauri::AppHandle, kind: Alert) -> Result<(), String> {
     let message = match kind {
         Alert::Low => "当前账号有额度窗口剩余不超过 10%，请查看看板。",
@@ -1011,6 +1024,7 @@ pub fn run() {
             restart_codex,
             update_tray_current_account,
             notify_quota,
+            open_release_page,
             diagnose_environment,
             load_usage_cache,
             query_current_usage,

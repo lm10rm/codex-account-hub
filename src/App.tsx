@@ -1,19 +1,49 @@
+import { useOrganizer } from "./useOrganizer";
+import { Settings, Trends, GroupPanel } from "./Panels";
+import type { Order } from "./organize";
+import { Icon } from "./Icon";
+import { version } from "../package.json";
+import "./workspace.css";
 import { Quotas, traySummary } from "./Quotas";
 import { Diagnostics } from "./Diagnostics";
 import { quotaAlert, shareQuery, runLimited } from "./dashboard-state";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { AccountList, LoginProgress, RecoveryReport, RestartResult, ReauthorizationOutcome, RuntimeInfo, SavedAccount, SwitchOutcome, UsageSnapshot } from "./types";
+import type {
+  AccountList,
+  LoginProgress,
+  RecoveryReport,
+  RestartResult,
+  ReauthorizationOutcome,
+  RuntimeInfo,
+  SavedAccount,
+  SwitchOutcome,
+  UsageSnapshot,
+} from "./types";
 import { isSnapshotStale, parseAutoRefresh, snapshotForAccount } from "./dashboard-state";
 import type { AutoRefreshMinutes } from "./dashboard-state";
 
 type LoadState = "idle" | "loading" | "ready" | "error";
 const NOTICE_DURATION_MS = 5_000;
 type Theme = "light" | "dark";
-type UsageErrorCode = "authentication_required" | "account_changed" | "timeout" | "runtime_unavailable" | "network" | "incompatible" | "app_server" | "local_io" | "unknown";
+type UsageErrorCode =
+  | "authentication_required"
+  | "account_changed"
+  | "timeout"
+  | "runtime_unavailable"
+  | "network"
+  | "incompatible"
+  | "app_server"
+  | "local_io"
+  | "unknown";
 type UsageError = { code: UsageErrorCode; message: string; reauthRequired: boolean };
-type SavedUsageState = { state: LoadState; snapshot: UsageSnapshot | null; error: UsageError | null; cached?: boolean };
+type SavedUsageState = {
+  state: LoadState;
+  snapshot: UsageSnapshot | null;
+  error: UsageError | null;
+  cached?: boolean;
+};
 type DialogState =
   | { type: "switch"; account: SavedAccount; restartCodex: boolean; force?: boolean; offline?: boolean }
   | { type: "delete"; account: SavedAccount }
@@ -28,7 +58,11 @@ function usageError(reason: unknown): UsageError {
       reauthRequired: Boolean(value.reauthRequired),
     };
   }
-  return { code: "unknown", message: reason instanceof Error ? reason.message : String(reason), reauthRequired: false };
+  return {
+    code: "unknown",
+    message: reason instanceof Error ? reason.message : String(reason),
+    reauthRequired: false,
+  };
 }
 
 function errorText(reason: unknown) {
@@ -52,9 +86,12 @@ function initialAutoRefresh(): AutoRefreshMinutes {
 
 function formatCapturedAt(timestamp: number | null) {
   if (!timestamp) return "尚未同步";
-  return new Intl.DateTimeFormat("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }).format(
-    new Date(timestamp * 1_000),
-  );
+  return new Intl.DateTimeFormat("zh-CN", {
+    month: "numeric",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(new Date(timestamp * 1_000));
 }
 
 function initialTheme(): Theme {
@@ -63,9 +100,16 @@ function initialTheme(): Theme {
   return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 }
 
-
-
-function ConfirmDialog({ dialog, renameValue, busy, onRenameValue, onCancel, onConfirm, onOffline, damaged }: {
+function ConfirmDialog({
+  dialog,
+  renameValue,
+  busy,
+  onRenameValue,
+  onCancel,
+  onConfirm,
+  onOffline,
+  damaged,
+}: {
   damaged: boolean;
   onOffline: (offline: boolean) => void;
   dialog: DialogState;
@@ -78,43 +122,87 @@ function ConfirmDialog({ dialog, renameValue, busy, onRenameValue, onCancel, onC
   const isRename = dialog.type === "rename";
   const isDelete = dialog.type === "delete";
   const force = dialog.type === "switch" && dialog.force;
-  const title = force ? "Codex 未正常退出，强制关闭？" : isRename
-    ? "重命名账号"
-    : isDelete
-      ? `删除 ${dialog.account.label}？`
-      : dialog.restartCodex
-        ? `切换到 ${dialog.account.label} 并重启？`
-        : `仅切换到 ${dialog.account.label}？`;
+  const title = force
+    ? "Codex 未正常退出，强制关闭？"
+    : isRename
+      ? "重命名账号"
+      : isDelete
+        ? `删除 ${dialog.account.label}？`
+        : dialog.restartCodex
+          ? `切换到 ${dialog.account.label} 并重启？`
+          : `仅切换到 ${dialog.account.label}？`;
   return (
     <div className="dialog-backdrop" role="presentation" onMouseDown={onCancel}>
-      <section className="dialog-panel" role="dialog" aria-modal="true" aria-labelledby="dialog-title" onMouseDown={(event) => event.stopPropagation()}>
+      <section
+        className="dialog-panel"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="dialog-title"
+        onMouseDown={(event) => event.stopPropagation()}
+      >
         <div className={`dialog-icon ${isDelete ? "danger" : ""}`}>{isDelete ? "!" : isRename ? "✎" : "↻"}</div>
         <h2 id="dialog-title">{title}</h2>
-        <span className="identity-hint">{dialog.account.email ?? "本机账号"} · {dialog.account.id.slice(-6)}</span>
+        <span className="identity-hint">
+          {dialog.account.email ?? "本机账号"} · {dialog.account.id.slice(-6)}
+        </span>
         {isRename ? (
           <label className="dialog-field">
             <span>账号名称</span>
-            <input autoFocus maxLength={80} value={renameValue} onChange={(event) => onRenameValue(event.target.value)} onKeyDown={(event) => {
-              if (event.key === "Enter" && renameValue.trim()) onConfirm();
-            }} />
+            <input
+              autoFocus
+              maxLength={80}
+              value={renameValue}
+              onChange={(event) => onRenameValue(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && renameValue.trim()) onConfirm();
+              }}
+            />
           </label>
         ) : (
-          <p>{isDelete
-            ? "将删除保险库中的账号和额度缓存，不会注销线上账号。最近 5 份加密切换备份可能仍包含此账号。"
-            : force ? `将中断任务，未保存的内容可能丢失。请先尝试手动退出。确认后将重新核验并切换到 ${dialog.account.label}。`
-            : dialog.restartCodex
-              ? "先验证目标账号，再请求桌面端正常退出。正在执行的任务可能中断，请先保存工作。退出后才会备份、切换并启动。"
-              : "应用会替换本机 Codex 登录，但不会关闭当前窗口。稍后需要手动重启 Codex 才能完全生效。"}</p>
+          <p>
+            {isDelete
+              ? "将删除保险库中的账号、分组归属、额度缓存和历史记录，不会注销线上账号。最近 5 份加密切换备份可能仍包含此账号。"
+              : force
+                ? `将中断任务，未保存的内容可能丢失。请先尝试手动退出。确认后将重新核验并切换到 ${dialog.account.label}。`
+                : dialog.restartCodex
+                  ? "先验证目标账号，再请求桌面端正常退出。正在执行的任务可能中断，请先保存工作。退出后才会备份、切换并启动。"
+                  : "应用会替换本机 Codex 登录，但不会关闭当前窗口。稍后需要手动重启 Codex 才能完全生效。"}
+          </p>
         )}
-        {dialog.type === "switch" && damaged && <p role="alert">主认证文件已损坏。继续将加密备份原文件并替换登录。</p>}
-        {dialog.type === "switch" && !force && <label className="offline-choice">
-          <input type="checkbox" disabled={busy} checked={!!dialog.offline} onChange={(e) => onOffline(e.target.checked)} />
-          离线切换，仅核对本地身份。无法确认服务器是否仍接受该授权。
-        </label>}
+        {dialog.type === "switch" && damaged && (
+          <p role="alert">主认证文件已损坏。继续将加密备份原文件并替换登录。</p>
+        )}
+        {dialog.type === "switch" && !force && (
+          <label className="offline-choice">
+            <input
+              type="checkbox"
+              disabled={busy}
+              checked={!!dialog.offline}
+              onChange={(e) => onOffline(e.target.checked)}
+            />
+            离线切换，仅核对本地身份。无法确认服务器是否仍接受该授权。
+          </label>
+        )}
         <div className="dialog-actions">
-          <button className="button ghost" onClick={onCancel} disabled={busy}>取消</button>
-          <button className={`button ${isDelete || force ? "danger" : "primary"}`} onClick={onConfirm} disabled={busy || (isRename && !renameValue.trim())}>
-            {busy ? "处理中…" : force ? "强制关闭并切换" : isDelete ? "确认删除" : isRename ? "保存名称" : dialog.restartCodex ? "切换并重启" : "确认切换"}
+          <button className="button ghost" onClick={onCancel} disabled={busy}>
+            取消
+          </button>
+          <button
+            className={`button ${isDelete || force ? "danger" : "primary"}`}
+            onClick={onConfirm}
+            disabled={busy || (isRename && !renameValue.trim())}
+          >
+            {busy
+              ? "处理中…"
+              : force
+                ? "强制关闭并切换"
+                : isDelete
+                  ? "确认删除"
+                  : isRename
+                    ? "保存名称"
+                    : dialog.restartCodex
+                      ? "切换并重启"
+                      : "确认切换"}
           </button>
         </div>
       </section>
@@ -123,6 +211,8 @@ function ConfirmDialog({ dialog, renameValue, busy, onRenameValue, onCancel, onC
 }
 
 export default function App() {
+  const [compact, setCompact] = useState(() => localStorage.getItem("hub-layout") === "compact");
+  const [filter, setFilter] = useState<"all" | "low" | "issue">("all");
   const [theme, setTheme] = useState<Theme>(initialTheme);
   const [access, setAccess] = useState<AccountList["access"] | null>(null);
   const [runtimeError, setRuntimeError] = useState<string | null>(null);
@@ -137,10 +227,18 @@ export default function App() {
   const [savedAccounts, setSavedAccounts] = useState<SavedAccount[]>([]);
   const [savedUsage, setSavedUsage] = useState<Record<string, SavedUsageState>>({});
   const [refreshingVault, setRefreshingVault] = useState(false);
-  const [showDiagnostics,setShowDiagnostics] = useState(false);
-  const [alerts,setAlerts] = useState(()=>localStorage.getItem("quota-alerts")==="on");
-  const lastLive = useRef<UsageSnapshot|null>(null);
-  const requests = useRef(new Map<string,Promise<UsageSnapshot>>());
+  const [now, setNow] = useState(Date.now());
+  const org = useOrganizer(savedAccounts, savedUsage, now);
+  const { record, forget, reset } = org;
+  const clearFilters = useCallback(() => {
+    setFilter("all");
+    reset();
+  }, [reset]);
+  const [panel, setPanel] = useState<"settings" | "trends" | "manage" | SavedAccount | null>(null);
+  const [showDiagnostics, setShowDiagnostics] = useState(false);
+  const [alerts, setAlerts] = useState(() => localStorage.getItem("quota-alerts") === "on");
+  const lastLive = useRef<UsageSnapshot | null>(null);
+  const requests = useRef(new Map<string, Promise<UsageSnapshot>>());
   const cacheHydrated = useRef(false);
   const fullRefreshInFlight = useRef(false);
   const pendingOperationRefresh = useRef(false);
@@ -159,7 +257,6 @@ export default function App() {
   const [renameValue, setRenameValue] = useState("");
   const [vaultError, setVaultError] = useState<string | null>(null);
   const [vaultNotice, setVaultNotice] = useState<string | null>(null);
-  const [now, setNow] = useState(Date.now());
   const [loginProgress, setLoginProgress] = useState<LoginProgress | null>(null);
   const [recoveryReport, setRecoveryReport] = useState<RecoveryReport | null>(null);
   const [recovering, setRecovering] = useState(false);
@@ -187,10 +284,14 @@ export default function App() {
   }, [recoveryReport]);
 
   useEffect(() => {
-    void invoke<RecoveryReport>("recovery_status").then((report) => {
-      setRecoveryReport(report);
-      if (report.restartSuggested) setRestartNeeded(true);
-    }).catch((reason) => setRecoveryReport({ messages: [errorText(reason)], needsAttention: true, restartSuggested: false }));
+    void invoke<RecoveryReport>("recovery_status")
+      .then((report) => {
+        setRecoveryReport(report);
+        if (report.restartSuggested) setRestartNeeded(true);
+      })
+      .catch((reason) =>
+        setRecoveryReport({ messages: [errorText(reason)], needsAttention: true, restartSuggested: false }),
+      );
   }, []);
 
   const runLogin = useCallback(async <T,>(command: string, args: Record<string, unknown>): Promise<T> => {
@@ -212,8 +313,10 @@ export default function App() {
     if (!loginProgress) return;
     try {
       const cancelled = await invoke<boolean>("cancel_login", { requestId: loginProgress.requestId });
-      if (cancelled) setLoginProgress((current) => current ? { ...current, phase: "cancelling" } : null);
-    } catch (reason) { setVaultError(errorText(reason)); }
+      if (cancelled) setLoginProgress((current) => (current ? { ...current, phase: "cancelling" } : null));
+    } catch (reason) {
+      setVaultError(errorText(reason));
+    }
   };
 
   const reconcileAccounts = useCallback(async () => {
@@ -234,9 +337,8 @@ export default function App() {
   useEffect(() => {
     window.localStorage.setItem("codex-account-hub-auto-refresh", String(autoRefreshMinutes));
     autoRefreshMinutesRef.current = autoRefreshMinutes;
-    nextBackgroundRefreshAt.current = autoRefreshMinutes === 0
-      ? Number.POSITIVE_INFINITY
-      : Date.now() + autoRefreshMinutes * 60_000;
+    nextBackgroundRefreshAt.current =
+      autoRefreshMinutes === 0 ? Number.POSITIVE_INFINITY : Date.now() + autoRefreshMinutes * 60_000;
   }, [autoRefreshMinutes]);
 
   useEffect(() => {
@@ -256,240 +358,366 @@ export default function App() {
     return () => window.removeEventListener("keydown", handleEscape);
   }, [managingAccount, switchingAccount, restarting]);
 
-  const requestUsage = useCallback((id:string,active:boolean,background:boolean) =>
-    shareQuery(requests.current,id,()=>active
-      ? invoke<UsageSnapshot>("query_current_usage",{expectedId:id,background})
-      : invoke<UsageSnapshot>("query_saved_usage",{accountId:id,background})),[]);
+  const requestUsage = useCallback(
+    (id: string, active: boolean, background: boolean) =>
+      shareQuery(requests.current, id, () =>
+        active
+          ? invoke<UsageSnapshot>("query_current_usage", { expectedId: id, background })
+          : invoke<UsageSnapshot>("query_saved_usage", { accountId: id, background }),
+      ),
+    [],
+  );
 
-  const refreshSavedAccounts = useCallback(async (accounts: SavedAccount[], background=false) => {
-    const outcomes: Record<string, UsageError | null> = {};
-    if (!accounts.length || vaultRefreshInFlight.current) return outcomes;
-    vaultRefreshInFlight.current = true;
-    setRefreshingVault(true);
-    setSavedUsage((previous) => {
-      const next = { ...previous };
-      for (const account of accounts) next[account.id] = { ...previous[account.id], state: "loading", snapshot: previous[account.id]?.snapshot ?? null, error: null };
-      return next;
-    });
-    try {
-      await runLimited(accounts,background?1:3,async (account) => {
-        if (background && operationBusyRef.current) {
-          setSavedUsage(prev=>({...prev,[account.id]:{...prev[account.id],state:prev[account.id]?.snapshot?"ready":"idle"}}));
+  const refreshSavedAccounts = useCallback(
+    async (accounts: SavedAccount[], background = false) => {
+      const outcomes: Record<string, UsageError | null> = {};
+      if (!accounts.length || vaultRefreshInFlight.current) return outcomes;
+      vaultRefreshInFlight.current = true;
+      setRefreshingVault(true);
+      setSavedUsage((previous) => {
+        const next = { ...previous };
+        for (const account of accounts)
+          next[account.id] = {
+            ...previous[account.id],
+            state: "loading",
+            snapshot: previous[account.id]?.snapshot ?? null,
+            error: null,
+          };
+        return next;
+      });
+      try {
+        await runLimited(accounts, background ? 1 : 3, async (account) => {
+          if (background && operationBusyRef.current) {
+            setSavedUsage((prev) => ({
+              ...prev,
+              [account.id]: { ...prev[account.id], state: prev[account.id]?.snapshot ? "ready" : "idle" },
+            }));
+            return;
+          }
+          try {
+            const usage = await requestUsage(account.id, false, background);
+            if (!snapshotForAccount(usage, account.id))
+              throw { code: "account_changed", message: "额度与账号不一致，请重新刷新", reauthRequired: false };
+            setSavedUsage((previous) => ({
+              ...previous,
+              [account.id]: { state: "ready", snapshot: usage, error: null },
+            }));
+            record(usage);
+            backgroundFailures.current.delete(account.id);
+            outcomes[account.id] = null;
+          } catch (reason) {
+            const queryError = usageError(reason);
+            setSavedUsage((previous) => ({
+              ...previous,
+              [account.id]: {
+                state: "error",
+                snapshot: previous[account.id]?.snapshot ?? null,
+                error: queryError,
+              },
+            }));
+            outcomes[account.id] = queryError;
+          }
+        });
+      } finally {
+        vaultRefreshInFlight.current = false;
+        setRefreshingVault(false);
+      }
+      return outcomes;
+    },
+    [requestUsage, record],
+  );
+
+  const refreshCurrentUsage = useCallback(
+    async (expectedId: string, background = false): Promise<UsageError | null> => {
+      setState("loading");
+      setError(null);
+      if (expectedId)
+        setSavedUsage((previous) => ({
+          ...previous,
+          [expectedId]: {
+            ...previous[expectedId],
+            state: "loading",
+            snapshot: previous[expectedId]?.snapshot ?? null,
+            error: null,
+          },
+        }));
+      try {
+        const usage = await requestUsage(expectedId, true, background);
+        const listing = await reconcileAccounts();
+        if (usage.accountId !== expectedId || listing.currentAccountId !== expectedId) {
+          throw { code: "account_changed", message: "查询期间账号已变化，请重新刷新", reauthRequired: false };
+        }
+        setSavedUsage((previous) => ({
+          ...previous,
+          [expectedId]: { state: "ready", snapshot: usage, error: null },
+        }));
+        if (listing.accounts.some((a) => a.id === expectedId)) record(usage);
+        setSnapshot(snapshotForAccount(usage, listing.currentAccountId));
+        backgroundFailures.current.delete(usage.accountId);
+        setState("ready");
+        return null;
+      } catch (reason) {
+        const queryError = usageError(reason);
+        setError(queryError.message);
+        setState("error");
+        if (expectedId)
+          setSavedUsage((previous) => ({
+            ...previous,
+            [expectedId]: {
+              state: "error",
+              snapshot: previous[expectedId]?.snapshot ?? null,
+              error: queryError,
+            },
+          }));
+        await reconcileAccounts().catch(() => undefined);
+        return queryError;
+      }
+    },
+    [reconcileAccounts, requestUsage, record],
+  );
+
+  const refresh = useCallback(
+    async (afterOperation = false, currentOnly = false): Promise<void> => {
+      if (fullRefreshInFlight.current || vaultRefreshInFlight.current) {
+        if (afterOperation) pendingOperationRefresh.current = true;
+        return;
+      }
+      if (!afterOperation && operationBusyRef.current) return;
+      fullRefreshInFlight.current = true;
+      setState("loading");
+      setError(null);
+      const cachedUsage = cacheHydrated.current
+        ? Promise.resolve<Record<string, UsageSnapshot> | null>(null)
+        : invoke<Record<string, UsageSnapshot>>("load_usage_cache").catch(() => null);
+      cacheHydrated.current = true;
+      try {
+        const listing = await reconcileAccounts();
+        const accounts = listing.accounts;
+        const cached = await cachedUsage;
+        if (cached) {
+          setSavedUsage((previous) => {
+            const next = { ...previous };
+            for (const account of accounts) {
+              if (account.identityPending) continue;
+              const cachedSnapshot = cached[account.id];
+              const current = previous[account.id];
+              if (
+                cachedSnapshot &&
+                (!current?.snapshot || cachedSnapshot.capturedAt > current.snapshot.capturedAt)
+              ) {
+                next[account.id] = { state: "ready", snapshot: cachedSnapshot, error: null, cached: true };
+              }
+            }
+            return next;
+          });
+          const activeSnapshot = listing.currentAccountId
+            ? snapshotForAccount(cached[listing.currentAccountId], listing.currentAccountId)
+            : null;
+          if (activeSnapshot) {
+            setSnapshot((current) =>
+              !current || activeSnapshot.capturedAt > current.capturedAt ? activeSnapshot : current,
+            );
+          }
+        }
+        if (listing.access.reason) {
+          setState("idle");
           return;
         }
         try {
-          const usage = await requestUsage(account.id,false,background);
-          if (!snapshotForAccount(usage, account.id)) throw { code: "account_changed", message: "额度与账号不一致，请重新刷新", reauthRequired: false };
-          setSavedUsage((previous) => ({ ...previous, [account.id]: { state: "ready", snapshot: usage, error: null } }));
-          backgroundFailures.current.delete(account.id);
-          outcomes[account.id] = null;
+          setRuntime(await invoke<RuntimeInfo>("discover_runtime"));
+          setRuntimeError(null);
         } catch (reason) {
-          const queryError = usageError(reason);
-          setSavedUsage((previous) => ({ ...previous, [account.id]: { state: "error", snapshot: previous[account.id]?.snapshot ?? null, error: queryError } }));
-          outcomes[account.id] = queryError;
+          setRuntime(null);
+          setRuntimeError(errorText(reason));
+          setState("error");
+          return;
         }
-      });
-    } finally {
-      vaultRefreshInFlight.current = false;
-      setRefreshingVault(false);
-    }
-    return outcomes;
-  }, [requestUsage]);
-
-  const refreshCurrentUsage = useCallback(async (expectedId: string,background=false): Promise<UsageError | null> => {
-    setState("loading");
-    setError(null);
-    if (expectedId) setSavedUsage((previous) => ({ ...previous, [expectedId]: {
-      ...previous[expectedId], state: "loading", snapshot: previous[expectedId]?.snapshot ?? null, error: null,
-    } }));
-    try {
-      const usage = await requestUsage(expectedId,true,background);
-      const listing = await reconcileAccounts();
-      if (usage.accountId !== expectedId || listing.currentAccountId !== expectedId) {
-        throw {code:"account_changed",message:"查询期间账号已变化，请重新刷新",reauthRequired:false};
-      }
-      setSavedUsage(previous=>({...previous,[expectedId]:{state:"ready",snapshot:usage,error:null}}));
-      setSnapshot(snapshotForAccount(usage, listing.currentAccountId));
-      backgroundFailures.current.delete(usage.accountId);
-      setState("ready");
-      return null;
-    } catch (reason) {
-      const queryError = usageError(reason);
-      setError(queryError.message);
-      setState("error");
-      if (expectedId) setSavedUsage((previous) => ({ ...previous, [expectedId]: {
-        state: "error", snapshot: previous[expectedId]?.snapshot ?? null, error: queryError,
-      } }));
-      await reconcileAccounts().catch(() => undefined);
-      return queryError;
-    }
-  }, [reconcileAccounts,requestUsage]);
-
-  const refresh = useCallback(async (afterOperation = false, currentOnly = false): Promise<void> => {
-    if (fullRefreshInFlight.current || vaultRefreshInFlight.current) {
-      if (afterOperation) pendingOperationRefresh.current = true;
-      return;
-    }
-    if (!afterOperation && operationBusyRef.current) return;
-    fullRefreshInFlight.current = true;
-    setState("loading");
-    setError(null);
-    const cachedUsage = cacheHydrated.current
-      ? Promise.resolve<Record<string, UsageSnapshot> | null>(null)
-      : invoke<Record<string, UsageSnapshot>>("load_usage_cache").catch(() => null);
-    cacheHydrated.current = true;
-    try {
-      const listing = await reconcileAccounts();
-      const accounts = listing.accounts;
-      const cached = await cachedUsage;
-      if (cached) {
-        setSavedUsage((previous) => {
-          const next = { ...previous };
-          for (const account of accounts) {
-            if (account.identityPending) continue;
-            const cachedSnapshot = cached[account.id];
-            const current = previous[account.id];
-            if (cachedSnapshot && (!current?.snapshot || cachedSnapshot.capturedAt > current.snapshot.capturedAt)) {
-              next[account.id] = { state: "ready", snapshot: cachedSnapshot, error: null, cached: true };
-            }
-          }
-          return next;
-        });
-        const activeSnapshot = listing.currentAccountId ? snapshotForAccount(cached[listing.currentAccountId], listing.currentAccountId) : null;
-        if (activeSnapshot) {
-          setSnapshot((current) => !current || activeSnapshot.capturedAt > current.capturedAt ? activeSnapshot : current);
-        }
-      }
-      if (listing.access.reason) { setState("idle"); return; }
-      try {
-        setRuntime(await invoke<RuntimeInfo>("discover_runtime"));
-        setRuntimeError(null);
+        if (!listing.currentAccountId) setState("idle");
+        await Promise.all([
+          listing.currentAccountId ? refreshCurrentUsage(listing.currentAccountId) : Promise.resolve(),
+          currentOnly
+            ? Promise.resolve()
+            : refreshSavedAccounts(accounts.filter((account) => !account.isActive && !account.identityPending)),
+        ]);
       } catch (reason) {
-        setRuntime(null); setRuntimeError(errorText(reason)); setState("error"); return;
+        setError(errorText(reason));
+        setState("error");
+      } finally {
+        fullRefreshInFlight.current = false;
+        const interval = autoRefreshMinutesRef.current;
+        if (!currentOnly && interval > 0) nextBackgroundRefreshAt.current = Date.now() + interval * 60_000;
+        if (pendingOperationRefresh.current) {
+          pendingOperationRefresh.current = false;
+          queueMicrotask(() => void refresh(true));
+        }
       }
-      if (!listing.currentAccountId) setState("idle");
-      await Promise.all([
-        listing.currentAccountId ? refreshCurrentUsage(listing.currentAccountId) : Promise.resolve(),
-        currentOnly ? Promise.resolve() : refreshSavedAccounts(accounts.filter((account) => !account.isActive && !account.identityPending)),
-      ]);
-    } catch (reason) {
-      setError(errorText(reason));
-      setState("error");
-    } finally {
-      fullRefreshInFlight.current = false;
-      const interval = autoRefreshMinutesRef.current;
-      if (!currentOnly && interval > 0) nextBackgroundRefreshAt.current = Date.now() + interval * 60_000;
-      if (pendingOperationRefresh.current) {
-        pendingOperationRefresh.current = false;
-        queueMicrotask(() => void refresh(true));
-      }
-    }
-  }, [reconcileAccounts, refreshCurrentUsage, refreshSavedAccounts]);
+    },
+    [reconcileAccounts, refreshCurrentUsage, refreshSavedAccounts],
+  );
 
-  const refreshAccount = useCallback(async (account: SavedAccount): Promise<UsageError | null> => {
-    if (operationBusyRef.current || fullRefreshInFlight.current || vaultRefreshInFlight.current) return null;
-    fullRefreshInFlight.current = true;
-    try {
-      const listing = await reconcileAccounts();
-      const latest = listing.accounts.find((item) => item.id === account.id);
-      if (!latest || latest.identityPending || listing.access.reason) return null;
-      if (latest.isActive) return await refreshCurrentUsage(latest.id);
-      const outcomes = await refreshSavedAccounts([latest]);
-      return outcomes[latest.id] ?? null;
-    } catch (reason) {
-      const queryError = usageError(reason);
-      setError(queryError.message);
-      setState("error");
-      return queryError;
-    } finally {
-      fullRefreshInFlight.current = false;
-      if (pendingOperationRefresh.current) {
-        pendingOperationRefresh.current = false;
-        queueMicrotask(() => void refresh(true));
+  const refreshAccount = useCallback(
+    async (account: SavedAccount): Promise<UsageError | null> => {
+      if (operationBusyRef.current || fullRefreshInFlight.current || vaultRefreshInFlight.current) return null;
+      fullRefreshInFlight.current = true;
+      try {
+        const listing = await reconcileAccounts();
+        const latest = listing.accounts.find((item) => item.id === account.id);
+        if (!latest || latest.identityPending || listing.access.reason) return null;
+        if (latest.isActive) return await refreshCurrentUsage(latest.id);
+        const outcomes = await refreshSavedAccounts([latest]);
+        return outcomes[latest.id] ?? null;
+      } catch (reason) {
+        const queryError = usageError(reason);
+        setError(queryError.message);
+        setState("error");
+        return queryError;
+      } finally {
+        fullRefreshInFlight.current = false;
+        if (pendingOperationRefresh.current) {
+          pendingOperationRefresh.current = false;
+          queueMicrotask(() => void refresh(true));
+        }
       }
-    }
-  }, [reconcileAccounts, refreshCurrentUsage, refreshSavedAccounts, refresh]);
+    },
+    [reconcileAccounts, refreshCurrentUsage, refreshSavedAccounts, refresh],
+  );
 
   const importCurrent = useCallback(async () => {
-    setImporting(true); setVaultError(null); setVaultNotice(null);
+    setImporting(true);
+    setVaultError(null);
+    setVaultNotice(null);
     try {
       await invoke<SavedAccount>("import_current_account", { label: null });
+      clearFilters();
       setVaultNotice("当前账号已安全保存。");
       await refresh(true);
-    } catch (reason) { setVaultError(errorText(reason)); }
-    finally { setImporting(false); }
-  }, [refresh]);
+    } catch (reason) {
+      setVaultError(errorText(reason));
+    } finally {
+      setImporting(false);
+    }
+  }, [refresh, clearFilters]);
 
   const addAccount = useCallback(async () => {
-    setAddingAccount(true); setVaultError(null); setVaultNotice(null);
+    setAddingAccount(true);
+    setVaultError(null);
+    setVaultNotice(null);
     try {
       await runLogin<SavedAccount>("add_account_with_login", { label: null });
+      clearFilters();
       setVaultNotice("新账号已添加并安全保存。");
       await refresh(true);
     } catch (reason) {
       if (errorText(reason) === "登录已取消") setVaultNotice("登录已取消，临时认证已清理。");
       else setVaultError(errorText(reason));
+    } finally {
+      setAddingAccount(false);
     }
-    finally { setAddingAccount(false); }
-  }, [refresh, runLogin]);
+  }, [refresh, runLogin, clearFilters]);
 
-  const executeSwitch = useCallback(async (request: Extract<DialogState, {type:"switch"}>) => {
-    const {account, restartCodex, offline = false, force = false} = request;
-    setSwitchingAccount(account.id); setVaultError(null); setVaultNotice(null); setRestartMessage(null);
-    try {
-      const outcome = await invoke<SwitchOutcome>("switch_saved_account", { accountId: account.id, restartCodex, offline, force });
-      setVaultNotice(`本地认证已切换到 ${outcome.account.label}。${offline ? "尚未验证在线授权。" : ""}`);
-      setRestartNeeded(!outcome.restartSucceeded);
-      setRestartMessage(outcome.restartSucceeded ? "已检测到 Codex 启动。请在桌面端确认实际登录账号。" : outcome.restartWarning
-        ? `账号已切换，Codex 重启未完成：${outcome.restartWarning}` : "当前登录已更新，可在方便时重启 Codex。");
-      setSnapshot(null);
-      setDialog(null);
-      await reconcileAccounts();
-      if (!offline) void refresh(true,true);
-    } catch (reason) {
-      const message = errorText(reason);
-      if (message.startsWith("退出超时") && restartCodex && !force) setDialog({ ...request, force: true });
-      else { setVaultError(message); setDialog(null); }
-    } finally { setSwitchingAccount(null); }
-  }, [refresh, reconcileAccounts]);
+  const executeSwitch = useCallback(
+    async (request: Extract<DialogState, { type: "switch" }>) => {
+      const { account, restartCodex, offline = false, force = false } = request;
+      setSwitchingAccount(account.id);
+      setVaultError(null);
+      setVaultNotice(null);
+      setRestartMessage(null);
+      try {
+        const outcome = await invoke<SwitchOutcome>("switch_saved_account", {
+          accountId: account.id,
+          restartCodex,
+          offline,
+          force,
+        });
+        setVaultNotice(`本地认证已切换到 ${outcome.account.label}。${offline ? "尚未验证在线授权。" : ""}`);
+        setRestartNeeded(!outcome.restartSucceeded);
+        setRestartMessage(
+          outcome.restartSucceeded
+            ? "已检测到 Codex 启动。请在桌面端确认实际登录账号。"
+            : outcome.restartWarning
+              ? `账号已切换，Codex 重启未完成：${outcome.restartWarning}`
+              : "当前登录已更新，可在方便时重启 Codex。",
+        );
+        setSnapshot(null);
+        clearFilters();
+        setDialog(null);
+        await reconcileAccounts();
+        if (!offline) void refresh(true, true);
+      } catch (reason) {
+        const message = errorText(reason);
+        if (message.startsWith("退出超时") && restartCodex && !force) setDialog({ ...request, force: true });
+        else {
+          setVaultError(message);
+          setDialog(null);
+        }
+      } finally {
+        setSwitchingAccount(null);
+      }
+    },
+    [refresh, reconcileAccounts, clearFilters],
+  );
 
   const executeRename = useCallback(async (account: SavedAccount, label: string) => {
-    setManagingAccount(account.id); setVaultError(null); setVaultNotice(null);
+    setManagingAccount(account.id);
+    setVaultError(null);
+    setVaultNotice(null);
     try {
       const updated = await invoke<SavedAccount>("rename_saved_account", { accountId: account.id, label });
-      setSavedAccounts((accounts) => accounts.map((item) => item.id === account.id ? { ...updated, isActive: item.isActive } : item));
+      setSavedAccounts((accounts) =>
+        accounts.map((item) => (item.id === account.id ? { ...updated, isActive: item.isActive } : item)),
+      );
       setVaultNotice("账号名称已更新。");
-    } catch (reason) { setVaultError(errorText(reason)); }
-    finally { setManagingAccount(null); }
+    } catch (reason) {
+      setVaultError(errorText(reason));
+    } finally {
+      setManagingAccount(null);
+    }
   }, []);
 
-  const reauthorizeAccount = useCallback(async (account: SavedAccount) => {
-    setOpenMenu(null);
-    setManagingAccount(account.id); setVaultError(null); setVaultNotice(null);
-    try {
-      const outcome = await runLogin<ReauthorizationOutcome>("reauthorize_account", { accountId: account.id });
-      backgroundFailures.current.delete(account.id);
-      setVaultNotice(outcome.currentAuthUpdated
-        ? `${account.label} 的当前登录和保险库已更新。请在方便时重启 Codex，让桌面端使用新授权。`
-        : `${account.label} 的保险库凭据已更新。切换到该账号后即可使用新授权。`);
-      if (outcome.currentAuthUpdated) { setRestartNeeded(true); setRestartMessage(null); }
-      await refresh(true);
-    } catch (reason) {
-      if (errorText(reason) === "登录已取消") setVaultNotice("登录已取消，原账号保持不变。");
-      else setVaultError(errorText(reason));
-    }
-    finally { setManagingAccount(null); }
-  }, [refresh, runLogin]);
+  const reauthorizeAccount = useCallback(
+    async (account: SavedAccount) => {
+      setOpenMenu(null);
+      setManagingAccount(account.id);
+      setVaultError(null);
+      setVaultNotice(null);
+      try {
+        const outcome = await runLogin<ReauthorizationOutcome>("reauthorize_account", { accountId: account.id });
+        backgroundFailures.current.delete(account.id);
+        setVaultNotice(
+          outcome.currentAuthUpdated
+            ? `${account.label} 的当前登录和保险库已更新。请在方便时重启 Codex，让桌面端使用新授权。`
+            : `${account.label} 的保险库凭据已更新。切换到该账号后即可使用新授权。`,
+        );
+        if (outcome.currentAuthUpdated) {
+          setRestartNeeded(true);
+          setRestartMessage(null);
+        }
+        await refresh(true);
+      } catch (reason) {
+        if (errorText(reason) === "登录已取消") setVaultNotice("登录已取消，原账号保持不变。");
+        else setVaultError(errorText(reason));
+      } finally {
+        setManagingAccount(null);
+      }
+    },
+    [refresh, runLogin],
+  );
 
   const retryRecovery = async () => {
-    setRecovering(true); setVaultError(null);
+    setRecovering(true);
+    setVaultError(null);
     try {
       const report = await invoke<RecoveryReport>("retry_recovery");
-      setRecoveryReport(report.messages.length ? report : { ...report, messages: ["恢复检查完成，没有待处理的问题。"] });
+      setRecoveryReport(
+        report.messages.length ? report : { ...report, messages: ["恢复检查完成，没有待处理的问题。"] },
+      );
       if (report.restartSuggested) setRestartNeeded(true);
       await refresh(true);
-    } catch (reason) { setRecoveryReport({ messages: [errorText(reason)], needsAttention: true, restartSuggested: false }); }
-    finally { setRecovering(false); }
+    } catch (reason) {
+      setRecoveryReport({ messages: [errorText(reason)], needsAttention: true, restartSuggested: false });
+    } finally {
+      setRecovering(false);
+    }
   };
 
   const executeRestart = async () => {
@@ -497,25 +725,49 @@ export default function App() {
     try {
       const result = await invoke<RestartResult>("restart_codex", { force: forceRestart });
       if (!result.succeeded && result.warning?.startsWith("退出超时") && !forceRestart) {
-        setForceRestart(true); return;
+        setForceRestart(true);
+        return;
       }
       setRestartDialog(false);
       setRestartNeeded(!result.succeeded);
-      setRestartMessage(result.succeeded ? "已检测到 Codex 启动，账号认证保持不变。" : result.warning ?? "Codex 未能启动，请重试。");
-    } catch (reason) { setRestartNeeded(true); setRestartMessage(errorText(reason)); setRestartDialog(false); }
-    finally { setRestarting(false); }
+      setRestartMessage(
+        result.succeeded
+          ? "已检测到 Codex 启动，账号认证保持不变。"
+          : (result.warning ?? "Codex 未能启动，请重试。"),
+      );
+    } catch (reason) {
+      setRestartNeeded(true);
+      setRestartMessage(errorText(reason));
+      setRestartDialog(false);
+    } finally {
+      setRestarting(false);
+    }
   };
 
-  const executeDelete = useCallback(async (account: SavedAccount) => {
-    setManagingAccount(account.id); setVaultError(null); setVaultNotice(null);
-    try {
-      await invoke("delete_saved_account", { accountId: account.id });
-      setSavedAccounts((accounts) => accounts.filter((item) => item.id !== account.id));
-      setSavedUsage((usage) => { const next = { ...usage }; delete next[account.id]; return next; });
-      setVaultNotice(`${account.label} 已从本机保险库删除。`);
-    } catch (reason) { setVaultError(errorText(reason)); }
-    finally { setManagingAccount(null); }
-  }, []);
+  const executeDelete = useCallback(
+    async (account: SavedAccount) => {
+      setManagingAccount(account.id);
+      setVaultError(null);
+      setVaultNotice(null);
+      try {
+        await invoke("delete_saved_account", { accountId: account.id });
+        forget(account.id);
+        clearFilters();
+        setSavedAccounts((accounts) => accounts.filter((item) => item.id !== account.id));
+        setSavedUsage((usage) => {
+          const next = { ...usage };
+          delete next[account.id];
+          return next;
+        });
+        setVaultNotice(`${account.label} 已从本机保险库删除。`);
+      } catch (reason) {
+        setVaultError(errorText(reason));
+      } finally {
+        setManagingAccount(null);
+      }
+    },
+    [forget, clearFilters],
+  );
 
   const confirmDialog = useCallback(async () => {
     if (!dialog) return;
@@ -528,7 +780,9 @@ export default function App() {
     setDialog(null);
   }, [dialog, executeDelete, executeRename, executeSwitch, renameValue]);
 
-  useEffect(() => { void refresh(); }, [refresh]);
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
 
   useEffect(() => {
     let disposed = false;
@@ -543,42 +797,53 @@ export default function App() {
     };
   }, [refresh]);
 
-  const sortedAccounts = useMemo(() => [...savedAccounts].sort((left, right) => Number(right.isActive) - Number(left.isActive)), [savedAccounts]);
+  const sortedAccounts = useMemo(
+    () => [...savedAccounts].sort((left, right) => Number(right.isActive) - Number(left.isActive)),
+    [savedAccounts],
+  );
   const activeAccount = sortedAccounts.find((account) => account.isActive) ?? null;
   const readOnly = !access || !!access.reason || !runtime || !!runtimeError;
-  const operationBusy = importing || addingAccount || switchingAccount !== null || managingAccount !== null || recovering || restarting;
+  const operationBusy =
+    importing ||
+    addingAccount ||
+    switchingAccount !== null ||
+    managingAccount !== null ||
+    recovering ||
+    restarting;
   operationBusyRef.current = operationBusy;
   const currentSnapshot = snapshotForAccount(snapshot, currentAccountId);
   const currentName = activeAccount?.label ?? currentSnapshot?.account?.email ?? "未识别当前账号";
 
   const runBackgroundRefresh = useCallback(async () => {
     if (
-      autoRefreshMinutesRef.current === 0
-      || backgroundRefreshInFlight.current
-      || operationBusyRef.current
-      || fullRefreshInFlight.current
-      || vaultRefreshInFlight.current
-    ) return;
+      autoRefreshMinutesRef.current === 0 ||
+      backgroundRefreshInFlight.current ||
+      operationBusyRef.current ||
+      fullRefreshInFlight.current ||
+      vaultRefreshInFlight.current
+    )
+      return;
 
     backgroundRefreshInFlight.current = true;
     fullRefreshInFlight.current = true;
     try {
       const listing = await reconcileAccounts();
       if (listing.access.reason || operationBusyRef.current) return;
-      const due = (id:string) => (backgroundFailures.current.get(id)?.nextAllowedAt ?? 0) <= Date.now();
+      const due = (id: string) => (backgroundFailures.current.get(id)?.nextAllowedAt ?? 0) <= Date.now();
       const active = listing.currentAccountId;
-      const saved = listing.accounts.filter(a=>!a.isActive && !a.identityPending && due(a.id));
-      const [currentError,outcomes]=await Promise.all([
-        active && due(active) ? refreshCurrentUsage(active,true) : Promise.resolve(null),
-        refreshSavedAccounts(saved,true),
+      const saved = listing.accounts.filter((a) => !a.isActive && !a.identityPending && due(a.id));
+      const [currentError, outcomes] = await Promise.all([
+        active && due(active) ? refreshCurrentUsage(active, true) : Promise.resolve(null),
+        refreshSavedAccounts(saved, true),
       ]);
-      if (active && currentError) outcomes[active]=currentError;
-      for (const [id,queryError] of Object.entries(outcomes)) {
+      if (active && currentError) outcomes[active] = currentError;
+      for (const [id, queryError] of Object.entries(outcomes)) {
         if (!queryError) continue;
-        const failures = (backgroundFailures.current.get(id)?.failures ?? 0)+1;
-        const delay = queryError.reauthRequired ? Number.POSITIVE_INFINITY
+        const failures = (backgroundFailures.current.get(id)?.failures ?? 0) + 1;
+        const delay = queryError.reauthRequired
+          ? Number.POSITIVE_INFINITY
           : Math.min(6 * 60 * 60_000, 10 * 60_000 * 2 ** (failures - 1));
-        backgroundFailures.current.set(id,{failures,nextAllowedAt:Date.now()+delay});
+        backgroundFailures.current.set(id, { failures, nextAllowedAt: Date.now() + delay });
       }
     } catch (reason) {
       setError(errorText(reason));
@@ -586,34 +851,51 @@ export default function App() {
       backgroundRefreshInFlight.current = false;
       fullRefreshInFlight.current = false;
       if (pendingOperationRefresh.current) {
-        pendingOperationRefresh.current=false;
-        queueMicrotask(()=>void refresh(true));
+        pendingOperationRefresh.current = false;
+        queueMicrotask(() => void refresh(true));
       }
     }
-  }, [reconcileAccounts, refreshCurrentUsage, refreshSavedAccounts,refresh]);
+  }, [reconcileAccounts, refreshCurrentUsage, refreshSavedAccounts, refresh]);
 
   useEffect(() => {
     let disposed = false;
     let checking = false;
     let unlisten: (() => void) | undefined;
-    const busy = () => operationBusyRef.current || backgroundRefreshInFlight.current
-      || fullRefreshInFlight.current || vaultRefreshInFlight.current;
+    const busy = () =>
+      operationBusyRef.current ||
+      backgroundRefreshInFlight.current ||
+      fullRefreshInFlight.current ||
+      vaultRefreshInFlight.current;
     const onFocus = async () => {
       if (disposed || checking || busy()) return;
       checking = true;
       try {
         // Native activation only checks local identity. WebView focus also fires after title-bar drags.
         const listing = await invoke<AccountList>("list_saved_accounts");
-        if (!disposed && !busy() && (listing.currentAccountId !== currentAccountIdRef.current || listing.access.mode !== access?.mode || listing.access.reason !== access?.reason)) await refresh();
+        if (
+          !disposed &&
+          !busy() &&
+          (listing.currentAccountId !== currentAccountIdRef.current ||
+            listing.access.mode !== access?.mode ||
+            listing.access.reason !== access?.reason)
+        )
+          await refresh();
       } catch (reason) {
         if (!disposed && !busy()) setError(errorText(reason));
-      } finally { checking = false; }
+      } finally {
+        checking = false;
+      }
     };
-    void listen("tauri://focus", () => void onFocus(), { target: { kind: "Window", label: "main" } }).then((stop) => {
-      if (disposed) stop();
-      else unlisten = stop;
-    });
-    return () => { disposed = true; unlisten?.(); };
+    void listen("tauri://focus", () => void onFocus(), { target: { kind: "Window", label: "main" } }).then(
+      (stop) => {
+        if (disposed) stop();
+        else unlisten = stop;
+      },
+    );
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
   }, [refresh, access?.mode, access?.reason]);
 
   useEffect(() => {
@@ -638,138 +920,591 @@ export default function App() {
   }, [runBackgroundRefresh]);
 
   const activeUsage = currentAccountId ? savedUsage[currentAccountId] : undefined;
-  const live = activeUsage?.state==="ready" && !activeUsage.cached && activeUsage.snapshot===currentSnapshot
-    && !isSnapshotStale(currentSnapshot,now) && !readOnly ? currentSnapshot : null;
-  const summary = traySummary(currentSnapshot,!live);
+  const live =
+    activeUsage?.state === "ready" &&
+    !activeUsage.cached &&
+    activeUsage.snapshot === currentSnapshot &&
+    !isSnapshotStale(currentSnapshot, now) &&
+    !readOnly
+      ? currentSnapshot
+      : null;
+  const summary = traySummary(currentSnapshot, !live);
   useEffect(() => {
-    void invoke("update_tray_current_account", { label: currentName,quota:summary }).catch(() => undefined);
-  }, [currentName,summary]);
+    void invoke("update_tray_current_account", { label: currentName, quota: summary }).catch(() => undefined);
+  }, [currentName, summary]);
 
-  useEffect(()=>{
-    if (lastLive.current?.accountId !== currentAccountId || !alerts || readOnly) lastLive.current=null;
+  useEffect(() => {
+    if (lastLive.current?.accountId !== currentAccountId || !alerts || readOnly) lastLive.current = null;
     if (!live || !alerts) return;
-    const kind=quotaAlert(lastLive.current,live);
-    lastLive.current=live;
-    if (kind) void invoke("notify_quota",{kind}).catch(()=>setVaultError("额度通知发送失败，请检查 Windows 通知设置。"));
-  },[live,alerts,currentAccountId,readOnly]);
+    const kind = quotaAlert(lastLive.current, live);
+    lastLive.current = live;
+    if (kind)
+      void invoke("notify_quota", { kind }).catch(() =>
+        setVaultError("额度通知发送失败，请检查 Windows 通知设置。"),
+      );
+  }, [live, alerts, currentAccountId, readOnly]);
+
+  const low = (a: SavedAccount) => {
+    const snap = savedUsage[a.id]?.snapshot;
+    return (
+      snap?.ordinaryUsageAllowed === false ||
+      [snap?.primary, snap?.secondary].some((w) => w?.remainingPercent != null && w.remainingPercent <= 10)
+    );
+  };
+  const issue = (a: SavedAccount) => a.identityPending || !!savedUsage[a.id]?.error;
+  const matches = org.rows.filter((a) => filter === "all" || (filter === "low" ? low(a) : issue(a)));
+  const refreshing = state === "loading" || refreshingVault;
+
+  const pickGroup = (name: string) => {
+    clearFilters();
+    org.setGroup(name);
+  };
+  const saveAlerts = (on: boolean) => {
+    setAlerts(on);
+    localStorage.setItem("quota-alerts", on ? "on" : "off");
+  };
+  const closePanel = () => setPanel(null);
 
   return (
-    <main className="app-shell" onClick={() => setOpenMenu(null)}>
-      <header className="topbar">
-        <div className="brand"><span className="brand-mark">C</span><div><h1>Codex Account Hub</h1><p>账号额度与安全切换</p></div></div>
-        <div className="top-actions">
-          <button className="button secondary diag-trigger" onClick={()=>setShowDiagnostics(true)} disabled={operationBusy}>运行诊断</button>
-          <label className="auto-refresh-control" title="应用驻留托盘时也会按此周期自动刷新">
-            <span>自动刷新</span>
-            <select value={autoRefreshMinutes} onChange={(event) => setAutoRefreshMinutes(Number(event.target.value) as AutoRefreshMinutes)} disabled={operationBusy}>
-              <option value={0}>关闭</option>
-              <option value={10}>10 分钟</option>
-              <option value={30}>30 分钟</option>
-              <option value={60}>60 分钟</option>
-            </select>
-          </label>
-          <button className="icon-button" aria-label={theme === "dark" ? "切换到浅色模式" : "切换到深色模式"} title={theme === "dark" ? "切换到浅色模式" : "切换到深色模式"} onClick={() => setTheme((value) => value === "dark" ? "light" : "dark")}>
-            {theme === "dark" ? "☀" : "☾"}
-          </button>
-          <button className="button secondary" onClick={() => void refresh()} disabled={state === "loading" || refreshingVault || operationBusy}>
-            <span className={state === "loading" || refreshingVault ? "spin" : ""}>↻</span>{state === "loading" || refreshingVault ? "正在刷新" : "刷新全部"}
-          </button>
-        </div>
-      </header>
-
-      <section className="summary-bar">
-        <div className={`summary-current ${currentAccountId ? "" : "unknown"}`}><span className="status-dot" /><span>当前</span><strong>{currentName}</strong><span className="plan-label">{currentSnapshot?.account?.planType?.toUpperCase() ?? activeAccount?.planType?.toUpperCase() ?? "UNKNOWN"}</span></div>
-        <div className="summary-meta"><span>{savedAccounts.length} 个账号</span><span className="divider" /><span>{runtime ? `${runtime.source} · ${runtime.codexVersion}` : "Codex 运行时"}</span></div>
-      </section>
-
-      {(access?.reason || runtimeError) && <section role="alert" className="notice-bar error">
-        <span>!</span><p>{access?.reason ? `${access.mode} · ${access.reason}` : `只读模式 · ${runtimeError}`}</p>
-        <button disabled={operationBusy} onClick={() => void refresh()}>重新检测</button>
-      </section>}
-      {access?.mode === "damaged" && <section role="alert" className="notice-bar error"><p>当前认证文件损坏，可从已保存的账号手动恢复。</p></section>}
-      {loginProgress && <section className="notice-bar login-status" role="status">
-        <span>↗</span><p>{{ starting: "正在准备登录…", queued: "正在等待当前操作结束…", waiting: "请在官方页面完成登录。", verifying: "正在验证登录账号…", saving: "正在安全保存账号，请稍候…", cancelling: "正在取消登录并清理临时认证…" }[loginProgress.phase]}</p>
-        <button onClick={() => void cancelLogin()} disabled={["starting", "saving", "cancelling"].includes(loginProgress.phase)}>取消登录</button>
-      </section>}
-
-      {recoveryReport && recoveryReport.messages.length > 0 && <section className={`notice-bar recovery-status ${recoveryReport.needsAttention ? "error" : ""}`} role="status">
-        <span>{recoveryReport.needsAttention ? "!" : "✓"}</span><p>{recoveryReport.messages.join(" ")}</p>
-        <button disabled={operationBusy} onClick={() => void retryRecovery()}>{recovering ? "正在恢复…" : "重试恢复"}</button>
-        {!recoveryReport.needsAttention && <button onClick={() => setRecoveryReport(null)}>关闭提示</button>}
-      </section>}
-
-      {(restartNeeded || restartMessage) && <section className="notice-bar restart-status" role="status">
-        <span>↻</span><p>{restartMessage ?? "当前登录已更新，请在方便时重启 Codex。"}</p>
-        {restartNeeded && <button onClick={() => { setForceRestart(false); setRestartDialog(true); }} disabled={operationBusy || readOnly}>重新启动 Codex</button>}
-      </section>}
-
-      {(vaultNotice || vaultError || error) && (
-        <section className={`notice-bar ${vaultError || error ? "error" : ""}`}>
-          <span>{vaultError || error ? "!" : addingAccount ? "↗" : "✓"}</span>
-          <p>{vaultError ?? error ?? (addingAccount ? "请在刚打开的官方页面完成登录，当前 Codex 账号不会被切换。" : vaultNotice)}</p>
-          {vaultError ? <button onClick={() => setVaultError(null)}>关闭提示</button> : error && <button disabled={operationBusy} onClick={() => void refresh()}>重试</button>}
-          {vaultError && <button disabled={operationBusy} onClick={() => void retryRecovery()}>检查并恢复</button>}
-        </section>
-      )}
-
-      <section className="accounts-section">
-        <div className="section-heading">
-          <div><span className="section-kicker">账号看板</span><h2>所有账号额度</h2><p>进度条显示剩余额度，重置时间每 30 秒更新。</p></div>
-          <div className="section-actions">
-            {!activeAccount && <button className="button secondary" onClick={() => void importCurrent()} disabled={operationBusy || readOnly || !currentAccountId}>{importing ? "正在保存…" : "导入当前账号"}</button>}
-            <button className="button primary" onClick={() => void addAccount()} disabled={operationBusy || readOnly || !runtime?.canLogin}><span>＋</span>{addingAccount ? "等待登录…" : "添加账号"}</button>
+    <main className={"app-shell" + (compact ? " compact" : "")} onClick={() => setOpenMenu(null)}>
+      <aside className="rail" inert={!!dialog || restartDialog}>
+        <div className="logo">
+          <span>
+            <Icon name="terminal" size={23} />
+          </span>
+          <div>
+            Codex<small>Account Hub</small>
           </div>
         </div>
+        <nav aria-label="主导航">
+          <button className={"nav-item" + (org.group === null ? " selected" : "")} onClick={clearFilters}>
+            <Icon name="board" />
+            账号看板
+          </button>
+          <button className="nav-item" onClick={() => setPanel("trends")}>
+            <Icon name="chart" />
+            额度趋势
+          </button>
+        </nav>
+        <div className="group-caption">账号分组</div>
+        <div className="rail-groups">
+          {["", ...org.names].map((name) => (
+            <button
+              key={name}
+              title={name || "未分组"}
+              className={"nav-item" + (org.group === name ? " selected" : "")}
+              onClick={() => pickGroup(name)}
+            >
+              <Icon name="folder" size={16} />
+              <span>{name || "未分组"}</span>
+              <small>{savedAccounts.filter((a) => (org.groups[a.id] || "") === name).length}</small>
+            </button>
+          ))}
+          {!org.names.length && <p>点击账号的「•••」分组</p>}
+        </div>
+        <div className="rail-bottom">
+          <button className="nav-item" onClick={() => setShowDiagnostics(true)} disabled={operationBusy}>
+            <Icon name="pulse" />
+            运行诊断
+          </button>
+          <button className="nav-item" onClick={() => setPanel("settings")}>
+            <Icon name="settings" />
+            设置
+          </button>
+          <div className="rail-meta">
+            <Icon name="shield" size={15} />
+            本地保险库 <span>v{version}</span>
+          </div>
+        </div>
+      </aside>
+      <div className="dashboard" inert={!!dialog || restartDialog}>
+        <header className="topbar">
+          <div className="heading">
+            <h1>
+              {org.group === null ? "账号看板" : org.group || "未分组"}
+              {org.group && (
+                <button className="text-action" onClick={() => setPanel("manage")}>
+                  管理分组
+                </button>
+              )}
+            </h1>
+            <div className="active-line">
+              <i className={"status-dot" + (!currentAccountId ? " unknown" : "")} />
+              当前登录 <strong title={currentName}>{currentName}</strong>
+            </div>
+          </div>
+          <div className="top-actions">
+            <button
+              className="icon-button"
+              aria-label={theme === "dark" ? "切换到浅色模式" : "切换到深色模式"}
+              onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+            >
+              <Icon name={theme === "dark" ? "sun" : "moon"} />
+            </button>
+            <button className="button" onClick={() => void refresh()} disabled={refreshing || operationBusy}>
+              <span className={refreshing ? "spin" : ""}>
+                <Icon name="refresh" size={15} />
+              </span>
+              {refreshing ? "正在刷新" : "刷新全部"}
+            </button>
+            {!activeAccount && (
+              <button
+                className="button secondary"
+                onClick={() => void importCurrent()}
+                disabled={operationBusy || readOnly || !currentAccountId}
+              >
+                {importing ? "正在保存…" : "导入当前账号"}
+              </button>
+            )}
+            <button
+              className="button primary"
+              onClick={() => void addAccount()}
+              disabled={operationBusy || readOnly || !runtime?.canLogin}
+            >
+              <Icon name="plus" />
+              {addingAccount ? "等待登录…" : "添加账号"}
+            </button>
+          </div>
+        </header>
 
-        {sortedAccounts.length === 0 ? (
-          <section className="empty-state"><div className="empty-icon">C</div><h3>还没有保存账号</h3><p>先导入当前登录，再添加其他账号，就能在这里统一查看额度。</p><button className="button primary" onClick={() => void importCurrent()} disabled={operationBusy || readOnly || !currentAccountId}>{importing ? "正在保存…" : "导入当前账号"}</button></section>
-        ) : (
-          <div className="account-list">
-            {sortedAccounts.map((account) => {
-              const usage: SavedUsageState = savedUsage[account.id] ?? { state: account.isActive && state === "loading" ? "loading" : "idle", snapshot: null, error: null };
-              const stale = isSnapshotStale(usage.snapshot, now);
-              const blocked = operationBusy || readOnly || account.identityPending;
-              return (
-                <article className={`account-row ${account.isActive ? "active" : ""}`} key={account.id}>
-                  <div className="account-row-heading">
-                    <div className="account-identity"><div className="avatar">{account.label.trim().charAt(0).toUpperCase() || "C"}</div><div><div className="account-title"><h3>{account.label}</h3><span className="identity-hint">{account.id.slice(-6)}</span>{account.isActive && <span className="active-badge">当前账号</span>}</div><div className="account-subtitle">{usage.snapshot?.account?.workspaceName && <span className="workspace-name" title={usage.snapshot.account.workspaceName}>{usage.snapshot.account.workspaceName}</span>}<span>{usage.snapshot?.account?.planType?.toUpperCase() ?? account.planType?.toUpperCase() ?? "UNKNOWN PLAN"}</span><span className={`sync-state ${stale ? "stale" : usage.state}`}>{usage.state === "loading" ? "刷新中" : usage.state === "error" ? usage.snapshot ? "缓存数据" : usage.error ? errorLabel(usage.error) : "读取失败" : usage.cached ? "缓存数据" : usage.state === "ready" ? "已同步" : "等待刷新"}{stale ? " · 数据陈旧" : ""}</span><span>{formatCapturedAt(usage.snapshot?.capturedAt ?? null)}</span></div></div></div>
-                    <div className="account-actions">
-                      {!account.isActive && !account.identityPending && !usage.error?.reauthRequired && <button className="button switch-primary" onClick={() => setDialog({ type: "switch", account, restartCodex: true })} disabled={blocked}>{switchingAccount === account.id ? "正在切换…" : "切换并重启"}</button>}
-                      <div className="menu-wrap" onClick={(event) => event.stopPropagation()}>
-                        <button className="icon-button menu-trigger" aria-label={`${account.label} 更多操作`} aria-expanded={openMenu === account.id} onClick={() => setOpenMenu((value) => value === account.id ? null : account.id)} disabled={blocked}>•••</button>
-                        {openMenu === account.id && <div className="account-menu">
-                          <button onClick={() => { setOpenMenu(null); void refreshAccount(account); }}>↻<span>刷新额度</span></button>
-                          {!account.isActive && !usage.error?.reauthRequired && <button onClick={() => { setOpenMenu(null); setDialog({ type: "switch", account, restartCodex: false }); }}>⇄<span>仅切换账号</span></button>}
-                          <button onClick={() => { setOpenMenu(null); setRenameValue(account.label); setDialog({ type: "rename", account }); }}>✎<span>重命名</span></button>
-                          <button disabled={!runtime?.canLogin} onClick={() => void reauthorizeAccount(account)}>↗<span>重新授权</span></button>
-                          {!account.isActive && <button className="danger" onClick={() => { setOpenMenu(null); setDialog({ type: "delete", account }); }}>×<span>删除账号</span></button>}
-                        </div>}
+        {(access?.reason || runtimeError) && (
+          <section role="alert" className="notice-bar error">
+            <span>!</span>
+            <p>{access?.reason ? `${access.mode} · ${access.reason}` : `只读模式 · ${runtimeError}`}</p>
+            <button disabled={operationBusy} onClick={() => void refresh()}>
+              重新检测
+            </button>
+          </section>
+        )}
+        {access?.mode === "damaged" && (
+          <section role="alert" className="notice-bar error">
+            <p>当前认证文件损坏，可从已保存的账号手动恢复。</p>
+          </section>
+        )}
+        {loginProgress && (
+          <section className="notice-bar login-status" role="status">
+            <span>↗</span>
+            <p>
+              {
+                {
+                  starting: "正在准备登录…",
+                  queued: "正在等待当前操作结束…",
+                  waiting: "请在官方页面完成登录。",
+                  verifying: "正在验证登录账号…",
+                  saving: "正在安全保存账号，请稍候…",
+                  cancelling: "正在取消登录并清理临时认证…",
+                }[loginProgress.phase]
+              }
+            </p>
+            <button
+              onClick={() => void cancelLogin()}
+              disabled={["starting", "saving", "cancelling"].includes(loginProgress.phase)}
+            >
+              取消登录
+            </button>
+          </section>
+        )}
+
+        {recoveryReport && recoveryReport.messages.length > 0 && (
+          <section
+            className={`notice-bar recovery-status ${recoveryReport.needsAttention ? "error" : ""}`}
+            role="status"
+          >
+            <span>{recoveryReport.needsAttention ? "!" : "✓"}</span>
+            <p>{recoveryReport.messages.join(" ")}</p>
+            <button disabled={operationBusy} onClick={() => void retryRecovery()}>
+              {recovering ? "正在恢复…" : "重试恢复"}
+            </button>
+            {!recoveryReport.needsAttention && <button onClick={() => setRecoveryReport(null)}>关闭提示</button>}
+          </section>
+        )}
+
+        {(restartNeeded || restartMessage) && (
+          <section className="notice-bar restart-status" role="status">
+            <span>↻</span>
+            <p>{restartMessage ?? "当前登录已更新，请在方便时重启 Codex。"}</p>
+            {restartNeeded && (
+              <button
+                onClick={() => {
+                  setForceRestart(false);
+                  setRestartDialog(true);
+                }}
+                disabled={operationBusy || readOnly}
+              >
+                重新启动 Codex
+              </button>
+            )}
+          </section>
+        )}
+
+        {(vaultNotice || vaultError || error) && (
+          <section className={`notice-bar ${vaultError || error ? "error" : ""}`}>
+            <span>{vaultError || error ? "!" : addingAccount ? "↗" : "✓"}</span>
+            <p>
+              {vaultError ??
+                error ??
+                (addingAccount ? "请在刚打开的官方页面完成登录，当前 Codex 账号不会被切换。" : vaultNotice)}
+            </p>
+            {vaultError ? (
+              <button onClick={() => setVaultError(null)}>关闭提示</button>
+            ) : (
+              error && (
+                <button disabled={operationBusy} onClick={() => void refresh()}>
+                  重试
+                </button>
+              )
+            )}
+            {vaultError && (
+              <button disabled={operationBusy} onClick={() => void retryRecovery()}>
+                检查并恢复
+              </button>
+            )}
+          </section>
+        )}
+
+        <section className="accounts-section">
+          {org.writeError && (
+            <section role="alert" className="notice-bar error">
+              无法写入本地存储，分组或历史变更可能未保存。
+            </section>
+          )}
+          <div className="toolbar">
+            <div className="filters">
+              {(
+                [
+                  ["all", "全部", org.rows.length],
+                  ["low", "低额度", org.rows.filter(low).length],
+                  ["issue", "需处理", org.rows.filter(issue).length],
+                ] as const
+              ).map(([id, label, count]) => (
+                <button key={id} aria-pressed={filter === id} onClick={() => setFilter(id)}>
+                  {label}
+                  <b>{count}</b>
+                </button>
+              ))}
+            </div>
+            <div className="tools">
+              <label className="search">
+                <Icon name="search" size={15} />
+                <input
+                  aria-label="搜索账号"
+                  type="search"
+                  placeholder="账号或工作区"
+                  value={org.search}
+                  onChange={(e) => org.setSearch(e.target.value)}
+                />
+              </label>
+              <select
+                aria-label="排序方式"
+                value={org.order}
+                onChange={(e) => org.setOrder(e.target.value as Order)}
+              >
+                <option value="active">当前置顶</option>
+                <option value="name">名称顺序</option>
+                <option value="remaining">剩余最多</option>
+                <option value="reset">最早重置</option>
+              </select>
+
+              <div className="layouts">
+                {[false, true].map((small) => (
+                  <button
+                    key={String(small)}
+                    aria-pressed={compact === small}
+                    title={small ? "紧凑列表" : "详细视图"}
+                    aria-label={small ? "紧凑列表" : "详细视图"}
+                    onClick={() => {
+                      setCompact(small);
+                      localStorage.setItem("hub-layout", small ? "compact" : "detail");
+                    }}
+                  >
+                    <Icon name={small ? "list" : "card"} />
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+          {!sortedAccounts.length ? (
+            <section className="empty-state">
+              <div className="empty-icon">
+                <Icon name="board" />
+              </div>
+              <h3>还没有保存账号</h3>
+              <p>导入当前登录或通过官方页面添加账号，即可在这里查看剩余额度。</p>
+            </section>
+          ) : !matches.length ? (
+            <section className="empty-state">
+              <h3>没有匹配的账号</h3>
+              <button className="button ghost" onClick={clearFilters}>
+                清除筛选
+              </button>
+            </section>
+          ) : (
+            <div className="account-list">
+              {matches.map((account) => {
+                const usage: SavedUsageState = savedUsage[account.id] ?? {
+                  state: account.isActive && state === "loading" ? "loading" : "idle",
+                  snapshot: null,
+                  error: null,
+                };
+                const stale = isSnapshotStale(usage.snapshot, now);
+                const blocked = operationBusy || readOnly || account.identityPending;
+                return (
+                  <article className={`account-row ${account.isActive ? "active" : ""}`} key={account.id}>
+                    <div className="account-row-heading">
+                      <div className="account-identity">
+                        <div className={"avatar tint-" + (parseInt(account.id.slice(-2), 16) % 5)}>
+                          {Array.from(account.label.trim())[0]?.toUpperCase() || "C"}
+                        </div>
+                        <div>
+                          <div className="account-title">
+                            <h3>{account.label}</h3>
+                            <span className="identity-hint">{account.id.slice(-6)}</span>
+                            {account.isActive && <span className="active-badge">当前账号</span>}
+                          </div>
+                          <div className="account-subtitle">
+                            {org.groups[account.id] && (
+                              <span className="group-label" title={org.groups[account.id]}>
+                                {org.groups[account.id]}
+                              </span>
+                            )}
+                            {usage.snapshot?.account?.workspaceName && (
+                              <span className="workspace-name" title={usage.snapshot.account.workspaceName}>
+                                {usage.snapshot.account.workspaceName}
+                              </span>
+                            )}
+                            <span>
+                              {usage.snapshot?.account?.planType?.toUpperCase() ??
+                                account.planType?.toUpperCase() ??
+                                "UNKNOWN PLAN"}
+                            </span>
+                            <span className={`sync-state ${stale ? "stale" : usage.state}`}>
+                              {usage.state === "loading"
+                                ? "刷新中"
+                                : usage.state === "error"
+                                  ? usage.snapshot
+                                    ? "缓存数据"
+                                    : usage.error
+                                      ? errorLabel(usage.error)
+                                      : "读取失败"
+                                  : usage.cached
+                                    ? "缓存数据"
+                                    : usage.state === "ready"
+                                      ? "已同步"
+                                      : "等待刷新"}
+                              {stale ? " · 数据陈旧" : ""}
+                            </span>
+                            <span>{formatCapturedAt(usage.snapshot?.capturedAt ?? null)}</span>
+                          </div>
+                        </div>
+                      </div>
+                      <div className="account-actions">
+                        {!account.isActive && !account.identityPending && !usage.error?.reauthRequired && (
+                          <button
+                            className="button switch-primary"
+                            onClick={() => setDialog({ type: "switch", account, restartCodex: true })}
+                            disabled={blocked}
+                          >
+                            <Icon name="swap" size={15} />
+                            {switchingAccount === account.id ? "正在切换…" : "切换并重启"}
+                          </button>
+                        )}
+                        <button
+                          title="刷新额度"
+                          className="icon-button quick-refresh"
+                          aria-label={"刷新 " + account.label}
+                          disabled={blocked || refreshing}
+                          onClick={() => void refreshAccount(account)}
+                        >
+                          <Icon name="refresh" size={15} />
+                        </button>
+                        <div className="menu-wrap" onClick={(event) => event.stopPropagation()}>
+                          <button
+                            className="icon-button menu-trigger"
+                            aria-label={`${account.label} 更多操作`}
+                            aria-expanded={openMenu === account.id}
+                            onClick={(e) => {
+                              const box = e.currentTarget.getBoundingClientRect();
+                              e.currentTarget.parentElement?.classList.toggle(
+                                "above",
+                                box.bottom + 260 > window.innerHeight && box.top > 260,
+                              );
+                              setOpenMenu((value) => (value === account.id ? null : account.id));
+                            }}
+                            disabled={blocked}
+                          >
+                            •••
+                          </button>
+                          {openMenu === account.id && (
+                            <div className="account-menu">
+                              <button
+                                onClick={() => {
+                                  setOpenMenu(null);
+                                  void refreshAccount(account);
+                                }}
+                              >
+                                <Icon name="refresh" />
+                                <span>刷新额度</span>
+                              </button>
+                              {!account.isActive && !usage.error?.reauthRequired && (
+                                <button
+                                  onClick={() => {
+                                    setOpenMenu(null);
+                                    setDialog({ type: "switch", account, restartCodex: false });
+                                  }}
+                                >
+                                  <Icon name="swap" />
+                                  <span>仅切换账号</span>
+                                </button>
+                              )}
+                              <button
+                                onClick={() => {
+                                  setOpenMenu(null);
+                                  setRenameValue(account.label);
+                                  setDialog({ type: "rename", account });
+                                }}
+                              >
+                                <Icon name="pencil" />
+                                <span>重命名</span>
+                              </button>
+                              <button
+                                onClick={() => {
+                                  setOpenMenu(null);
+                                  setPanel(account);
+                                }}
+                              >
+                                <Icon name="folder" />
+                                <span>设置分组</span>
+                              </button>
+                              <button
+                                disabled={!runtime?.canLogin}
+                                onClick={() => void reauthorizeAccount(account)}
+                              >
+                                <Icon name="arrow" />
+                                <span>重新授权</span>
+                              </button>
+                              {!account.isActive && (
+                                <button
+                                  className="danger"
+                                  onClick={() => {
+                                    setOpenMenu(null);
+                                    setDialog({ type: "delete", account });
+                                  }}
+                                >
+                                  <Icon name="remove" />
+                                  <span>删除账号</span>
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
                       </div>
                     </div>
-                  </div>
-                  {account.identityPending && <div className="account-error">旧账号身份待核验，原加密副本已保留。请通过“添加账号”重新登录，或导入当前账号。</div>}
-                  {usage.error && <div className="account-error"><span title={usage.error.message}>{usage.snapshot ? `${errorLabel(usage.error)}，正在显示上次成功数据` : errorLabel(usage.error)}：{usage.error.message}</span><button onClick={() => usage.error?.reauthRequired ? void reauthorizeAccount(account) : void refreshAccount(account)} disabled={state === "loading" || refreshingVault || blocked || (usage.error.reauthRequired && !runtime?.canLogin)}>{usage.error.reauthRequired ? "重新授权" : "重试"}</button></div>}
-                  <Quotas snapshot={usage.snapshot} now={now} loading={usage.state==="loading"} />
-                </article>
-              );
-            })}
-          </div>
-        )}
-      </section>
+                    {account.identityPending && (
+                      <div className="account-error">
+                        旧账号身份待核验，原加密副本已保留。请通过“添加账号”重新登录，或导入当前账号。
+                      </div>
+                    )}
+                    {usage.error && (
+                      <div className="account-error">
+                        <span title={usage.error.message}>
+                          {usage.snapshot
+                            ? `${errorLabel(usage.error)}，正在显示上次成功数据`
+                            : errorLabel(usage.error)}
+                          ：{usage.error.message}
+                        </span>
+                        <button
+                          onClick={() =>
+                            usage.error?.reauthRequired
+                              ? void reauthorizeAccount(account)
+                              : void refreshAccount(account)
+                          }
+                          disabled={
+                            state === "loading" ||
+                            refreshingVault ||
+                            blocked ||
+                            (usage.error.reauthRequired && !runtime?.canLogin)
+                          }
+                        >
+                          {usage.error.reauthRequired ? "重新授权" : "重试"}
+                        </button>
+                      </div>
+                    )}
+                    <Quotas snapshot={usage.snapshot} now={now} loading={usage.state === "loading"} />
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </section>
 
-      <footer className="app-footer">
-        <label className="alert-toggle"><input type="checkbox" checked={alerts} onChange={event=>{
-          setAlerts(event.target.checked);
-          localStorage.setItem("quota-alerts",event.target.checked?"on":"off");
-        }}/>额度提醒<span>当前账号剩余 ≤ 10%、受限或恢复时通知</span></label>
-        <span>关闭窗口后驻留系统托盘</span>
-      </footer>
-      {showDiagnostics && <Diagnostics live={live} onClose={()=>setShowDiagnostics(false)} />}
-      {dialog && <ConfirmDialog damaged={access?.mode === "damaged"} onOffline={(offline) => dialog.type === "switch" && setDialog({ ...dialog, offline })} dialog={dialog} renameValue={renameValue} busy={switchingAccount !== null || managingAccount !== null} onRenameValue={setRenameValue} onCancel={() => { if (!switchingAccount && !managingAccount) setDialog(null); }} onConfirm={() => void confirmDialog()} />}
-      {restartDialog && <div className="dialog-backdrop"><section className="dialog-panel" role="dialog" aria-modal="true" aria-labelledby="restart-title">
-        <h2 id="restart-title">{forceRestart ? "Codex 未退出，强制关闭？" : "重新启动 Codex？"}</h2><p>{forceRestart ? "强制关闭可能导致未保存的任务丢失，请先尝试正常退出。" : "将关闭 Codex 窗口并中断正在执行的任务。当前账号认证不会再次切换。"}</p>
-        <div className="dialog-actions"><button className="button ghost" disabled={restarting} onClick={() => setRestartDialog(false)}>取消</button><button className="button primary" disabled={restarting} onClick={() => void executeRestart()}>{restarting ? "正在重启…" : forceRestart ? "强制关闭并重启" : "确认重启"}</button></div>
-      </section></div>}
+        <footer className="app-footer">
+          <button className="text-action scheduler" onClick={() => setPanel("settings")}>
+            <Icon name="clock" size={14} />
+            {autoRefreshMinutes ? "每 " + autoRefreshMinutes + " 分钟刷新" : "自动刷新已关闭"} · 额度提醒
+            {alerts ? "已开启" : "已关闭"}
+          </button>
+          <span>{runtime ? runtime.source + " · " + runtime.codexVersion : "关闭窗口后驻留系统托盘"}</span>
+        </footer>
+      </div>
+      {panel === "settings" && (
+        <Settings
+          org={org}
+          theme={theme}
+          setTheme={setTheme}
+          interval={autoRefreshMinutes}
+          setInterval={setAutoRefreshMinutes}
+          alerts={alerts}
+          setAlerts={saveAlerts}
+          close={closePanel}
+        />
+      )}
+      {panel === "trends" && (
+        <Trends
+          org={org}
+          accounts={sortedAccounts}
+          now={now}
+          close={closePanel}
+          settings={() => setPanel("settings")}
+        />
+      )}
+      {panel && (panel === "manage" || typeof panel === "object") && (
+        <GroupPanel org={org} account={panel === "manage" ? null : panel} close={closePanel} />
+      )}
+      {showDiagnostics && <Diagnostics live={live} onClose={() => setShowDiagnostics(false)} />}
+      {dialog && (
+        <ConfirmDialog
+          damaged={access?.mode === "damaged"}
+          onOffline={(offline) => dialog.type === "switch" && setDialog({ ...dialog, offline })}
+          dialog={dialog}
+          renameValue={renameValue}
+          busy={switchingAccount !== null || managingAccount !== null}
+          onRenameValue={setRenameValue}
+          onCancel={() => {
+            if (!switchingAccount && !managingAccount) setDialog(null);
+          }}
+          onConfirm={() => void confirmDialog()}
+        />
+      )}
+      {restartDialog && (
+        <div className="dialog-backdrop">
+          <section className="dialog-panel" role="dialog" aria-modal="true" aria-labelledby="restart-title">
+            <h2 id="restart-title">{forceRestart ? "Codex 未退出，强制关闭？" : "重新启动 Codex？"}</h2>
+            <p>
+              {forceRestart
+                ? "强制关闭可能导致未保存的任务丢失，请先尝试正常退出。"
+                : "将关闭 Codex 窗口并中断正在执行的任务。当前账号认证不会再次切换。"}
+            </p>
+            <div className="dialog-actions">
+              <button className="button ghost" disabled={restarting} onClick={() => setRestartDialog(false)}>
+                取消
+              </button>
+              <button className="button primary" disabled={restarting} onClick={() => void executeRestart()}>
+                {restarting ? "正在重启…" : forceRestart ? "强制关闭并重启" : "确认重启"}
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
     </main>
   );
 }

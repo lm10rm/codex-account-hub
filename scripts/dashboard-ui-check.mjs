@@ -96,7 +96,8 @@ export async function invoke(command, args = {}) {
       return { account: accounts.find(a => a.id === args.accountId), restartRequested: args.restartCodex, restartSucceeded: false, codexWasRunning: false, processesClosed: 0, restartWarning: scenario === 'restart-failure' ? '未检测到 Codex 启动' : null };
     case 'update_tray_current_account': state.tray=args; return;
     case 'notify_quota': state.notifications.push(args.kind); return;
-    case 'diagnose_environment': return {version:'0.9.0',cli:'fixture',source:'桌面安装包',login:true,handshake:true,desktop:true,mode:'file',reason:null,pending:0,concurrency:3};
+    case 'open_release_page': state.opened=true; return;
+    case 'diagnose_environment': return {version:'1.0.0',cli:'fixture',source:'桌面安装包',login:true,handshake:true,desktop:true,mode:'file',reason:null,pending:0,concurrency:3};
     default: throw new Error('Unexpected test command: ' + command);
   }
 }
@@ -118,217 +119,529 @@ const bundle = await build({
   configFile: false,
   root: fileURLToPath(new URL("../", import.meta.url)),
   esbuild: { jsx: "automatic" },
-  plugins: [{
-    name: "fixture-ipc",
-    enforce: "pre",
-    resolveId(id) { if (modules.has(id)) return `\0${id}`; },
-    load(id) { return modules.get(id.slice(1)); },
-  }],
+  plugins: [
+    {
+      name: "fixture-ipc",
+      enforce: "pre",
+      resolveId(id) {
+        if (modules.has(id)) return `\0${id}`;
+      },
+      load(id) {
+        return modules.get(id.slice(1));
+      },
+    },
+  ],
   build: { write: false, minify: false },
 });
-const assets = new Map(bundle.output.map(item => [item.fileName, item.type === "chunk" ? item.code : item.source]));
+const assets = new Map(
+  bundle.output.map((item) => [item.fileName, item.type === "chunk" ? item.code : item.source]),
+);
 const server = createServer((request, response) => {
   const pathname = new URL(request.url, "http://127.0.0.1").pathname;
   const name = pathname === "/" ? "index.html" : pathname.slice(1);
-  if (!assets.has(name)) { response.writeHead(404); response.end(); return; }
-  response.setHeader("Content-Type", name.endsWith(".html") ? "text/html; charset=utf-8" : name.endsWith(".css") ? "text/css" : "text/javascript");
+  if (!assets.has(name)) {
+    response.writeHead(404);
+    response.end();
+    return;
+  }
+  response.setHeader(
+    "Content-Type",
+    name.endsWith(".html") ? "text/html; charset=utf-8" : name.endsWith(".css") ? "text/css" : "text/javascript",
+  );
   response.end(assets.get(name));
 });
 let browser;
 try {
-  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const base = `http://127.0.0.1:${server.address().port}`;
   browser = await chromium.launch({ channel: process.env.TEST_BROWSER_CHANNEL || "msedge", headless: true });
   const page = await browser.newPage({ viewport: { width: 1120, height: 760 } });
+  let updates = 0;
+  await page.route("https://api.github.com/repos/lm10rm/codex-account-hub/releases/latest", async (route) => {
+    updates++;
+    await route.fulfill({
+      headers: { "Access-Control-Allow-Origin": "*" },
+      json: { tag_name: "v2.0.0", draft: false, prerelease: false },
+    });
+  });
   const errors = [];
   if (process.env.DEBUG_HUB_UI) {
-    page.on("request", request => console.log("REQUEST", request.url()));
-    page.on("response", response => console.log("RESPONSE", response.status(), response.url()));
-    page.on("console", message => console.log("BROWSER", message.text()));
+    page.on("request", (request) => console.log("REQUEST", request.url()));
+    page.on("response", (response) => console.log("RESPONSE", response.status(), response.url()));
+    page.on("console", (message) => console.log("BROWSER", message.text()));
   }
   page.setDefaultTimeout(10_000);
-  page.on("pageerror", error => { errors.push(error.message); console.error(error.message); });
-  const row = label => page.locator(".account-row").filter({ has: page.getByRole("heading", { name: label, exact: true }) });
+  page.on("pageerror", (error) => {
+    errors.push(error.message);
+    console.error(error.message);
+  });
+  const row = (label) =>
+    page.locator(".account-row").filter({ has: page.getByRole("heading", { name: label, exact: true }) });
   const settled = async () => {
-    await page.waitForFunction(() => document.querySelectorAll(".account-row").length === 2 && !document.querySelector(".sync-state.loading") && !document.querySelector(".spin"));
+    await page.waitForFunction(
+      () =>
+        document.querySelectorAll(".account-row").length === 2 &&
+        !document.querySelector(".sync-state.loading") &&
+        !document.querySelector(".spin"),
+    );
   };
-  const check = (condition, message) => { assert.ok(condition, message); console.log(`PASS ${message}`); };
+  const check = (condition, message) => {
+    assert.ok(condition, message);
+    console.log(`PASS ${message}`);
+  };
 
   await page.goto(base, { waitUntil: "commit" });
   await settled();
-  check(await page.locator("select").inputValue() === "10", "首次默认 10 分钟刷新");
-  check(await row("测试账号 A").locator(".quota-heading strong").first().innerText() === "70%", "当前账号额度正确");
+  const settings = async () => page.getByRole("button", { name: "设置", exact: true }).click();
+  const closePanel = async () =>
+    page.getByRole("dialog").getByRole("button", { name: "关闭", exact: true }).click();
+  await settings();
+  check(
+    (await page
+      .getByRole("dialog")
+      .getByRole("combobox", { name: /自动刷新/ })
+      .inputValue()) === "10",
+    "首次默认 10 分钟刷新",
+  );
+  check(updates === 0, "打开设置不会自动联网检查更新");
+  await page.getByRole("button", { name: "检查更新" }).click();
+  await page.getByText(/发现新版本 v2.0.0/).waitFor();
+  check(updates === 1 && !(await page.evaluate(() => window.__hubTest.state.opened)), "手动检查更新不会自动跳转");
+  await page.getByRole("button", { name: /前往 GitHub/ }).click();
+  check(await page.evaluate(() => window.__hubTest.state.opened), "只通过固定发布页命令打开更新");
+  await closePanel();
+  check(
+    (await row("测试账号 A").locator(".quota-heading strong").first().innerText()) === "70%",
+    "当前账号额度正确",
+  );
 
-  const beforeFocus = await page.evaluate(() => ({ current: window.__hubTest.state.currentQueries, saved: window.__hubTest.state.savedQueries, list: window.__hubTest.state.listCalls }));
-  await page.evaluate(() => {
-    for (let i = 0; i < 5; i++) {
-      window.dispatchEvent(new Event('blur'));
-      window.dispatchEvent(new Event('focus'));
-      window.dispatchEvent(new Event('resize'));
-      window.__hubTest.emit('tauri://move');
-    }
-  });
-  await page.waitForTimeout(200);
-  check(await page.evaluate(expected => window.__hubTest.state.currentQueries === expected.current && window.__hubTest.state.savedQueries === expected.saved && window.__hubTest.state.listCalls === expected.list, beforeFocus), '拖动相关的网页焦点和移动事件不触发刷新');
-  await page.evaluate(() => { for (let i = 0; i < 5; i++) window.__hubTest.emit('tauri://focus'); });
-  await page.waitForFunction(previous => window.__hubTest.state.listCalls > previous, beforeFocus.list);
-  await page.waitForTimeout(200);
-  check(await page.evaluate(expected => window.__hubTest.state.currentQueries === expected.current && window.__hubTest.state.savedQueries === expected.saved && window.__hubTest.state.listCalls === expected.list + 1, beforeFocus), '重复窗口激活合并身份检查，账号未变不查询额度');
+  const capture = async (name) => {
+    if (process.env.HUB_PREVIEW)
+      await page.screenshot({ path: process.env.HUB_PREVIEW + "/" + name + ".png", fullPage: true });
+  };
+  await capture("detail");
+  await page.getByRole("button", { name: "紧凑列表" }).click();
+  await page.setViewportSize({ width: 760, height: 600 });
+  await capture("compact");
+  check(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= innerWidth && !!document.querySelector(".compact"),
+    ),
+    "紧凑视图适应最小宽度",
+  );
+  await page.getByRole("button", { name: /低额度/ }).click();
+  check(await page.getByRole("button", { name: "清除筛选" }).isVisible(), "低额度筛选为空可恢复");
+  await page.getByRole("button", { name: "清除筛选" }).click();
+  await page.setViewportSize({ width: 1120, height: 760 });
+  await page.getByRole("button", { name: "详细视图" }).click();
+  if (!process.env.HUB_PANELS_ONLY) {
+    const beforeFocus = await page.evaluate(() => ({
+      current: window.__hubTest.state.currentQueries,
+      saved: window.__hubTest.state.savedQueries,
+      list: window.__hubTest.state.listCalls,
+    }));
+    await page.evaluate(() => {
+      for (let i = 0; i < 5; i++) {
+        window.dispatchEvent(new Event("blur"));
+        window.dispatchEvent(new Event("focus"));
+        window.dispatchEvent(new Event("resize"));
+        window.__hubTest.emit("tauri://move");
+      }
+    });
+    await page.waitForTimeout(200);
+    check(
+      await page.evaluate(
+        (expected) =>
+          window.__hubTest.state.currentQueries === expected.current &&
+          window.__hubTest.state.savedQueries === expected.saved &&
+          window.__hubTest.state.listCalls === expected.list,
+        beforeFocus,
+      ),
+      "拖动相关的网页焦点和移动事件不触发刷新",
+    );
+    await page.evaluate(() => {
+      for (let i = 0; i < 5; i++) window.__hubTest.emit("tauri://focus");
+    });
+    await page.waitForFunction((previous) => window.__hubTest.state.listCalls > previous, beforeFocus.list);
+    await page.waitForTimeout(200);
+    check(
+      await page.evaluate(
+        (expected) =>
+          window.__hubTest.state.currentQueries === expected.current &&
+          window.__hubTest.state.savedQueries === expected.saved &&
+          window.__hubTest.state.listCalls === expected.list + 1,
+        beforeFocus,
+      ),
+      "重复窗口激活合并身份检查，账号未变不查询额度",
+    );
 
-  await page.evaluate(() => { window.__hubTest.state.active = window.__hubTest.b; window.__hubTest.emit('tauri://focus'); });
-  await page.waitForFunction(() => document.querySelector(".account-row.active h3")?.textContent === "测试账号 B");
-  await settled();
-  check(await row("测试账号 B").locator(".quota-heading strong").first().innerText() === "40%", "外部换号后身份与额度同步");
-  check(await row("测试账号 A").locator(".quota-heading strong").first().innerText() === "70%", "旧账号没有串入新账号额度");
-
-  await page.evaluate(() => { window.__hubTest.state.active = window.__hubTest.a; window.__hubTest.advance(11 * 60_000); window.__hubTest.emit("background-refresh-clock"); });
-  await page.waitForFunction(() => document.querySelector(".account-row.active h3")?.textContent === "测试账号 A");
-  await settled();
-  check(await row("测试账号 A").locator(".quota-heading strong").first().innerText() === "70%", "后台时钟触发时重新识别外部换号");
-
-  check(await page.evaluate(()=>window.__hubTest.state.currentBackground && window.__hubTest.state.savedBackground),'后台刷新使用轻量查询模式');
-
-  await page.goto(`${base}/?scenario=auth-error`);
-  await settled();
-  check((await row("测试账号 A").locator(".account-error").innerText()).includes("登录失效"), "首次查询失败在当前卡片显示错误");
-  await row("测试账号 A").getByRole("button", { name: "重新授权", exact: true }).click();
-  await page.waitForFunction(() => [...document.querySelectorAll(".notice-bar")].some(el => el.textContent.includes("当前登录和保险库已更新")));
-  await settled();
-  check(await row("测试账号 A").locator(".quota-heading strong").first().innerText() === "70%", "重新授权完成后自动刷新并恢复额度");
-
-  await page.goto(`${base}/?scenario=concurrent-reauth`);
-  await page.waitForFunction(() => typeof window.__hubTest.state.releaseQuery === "function");
-  await row("测试账号 A").getByRole("button", { name: "测试账号 A 更多操作" }).click();
-  await row("测试账号 A").getByRole("button", { name: /重新授权/ }).click();
-  await page.waitForFunction(() => window.__hubTest.state.currentQueries >= 2 && document.querySelector(".account-row.active .quota-heading strong")?.textContent === "90%");
-  check(true, "授权完成与旧查询重叠时仍执行后续刷新");
-
-  await page.goto(`${base}/?scenario=recovery`);
-  await settled();
-  await row("测试账号 A").getByRole("button", { name: "测试账号 A 更多操作" }).click();
-  await row("测试账号 A").getByRole("button", { name: "仅切换账号" }).click();
-  await page.getByRole("button", { name: "确认切换", exact: true }).click();
-  await page.waitForFunction(() => document.querySelector(".account-row.active h3")?.textContent === "测试账号 A");
-  await settled();
-  check(await row("测试账号 A").locator(".quota-heading strong").first().innerText() === "70%", "主认证异常时可通过已保存账号恢复");
-
-  await page.goto(`${base}/?scenario=stale`);
-  await settled();
-  check((await row("测试账号 A").locator(".sync-state").innerText()).includes("数据陈旧"), "旧缓存明确标注数据陈旧");
-  check(await row("测试账号 A").locator(".quota-heading strong").first().innerText() === "70%", "网络失败保留最后成功额度");
-  await page.evaluate(() => { window.__hubTest.state.mismatch = true; });
-  await page.getByRole("button", { name: "刷新全部" }).click();
-  await settled();
-  check((await row("测试账号 B").locator(".account-error").innerText()).includes("额度与账号不一致"), "错误归属的响应被拒绝");
-  check(await row("测试账号 B").locator(".quota-heading strong").first().innerText() === "40%", "错误归属响应不覆盖已有额度");
-  for (const scenario of ['cancel-login', 'cancel-reauth']) {
-    await page.goto(`${base}/?scenario=${scenario}`);
+    await page.evaluate(() => {
+      window.__hubTest.state.active = window.__hubTest.b;
+      window.__hubTest.emit("tauri://focus");
+    });
+    await page.waitForFunction(
+      () => document.querySelector(".account-row.active h3")?.textContent === "测试账号 B",
+    );
     await settled();
-    if (scenario === 'cancel-login') await page.getByRole('button', { name: '添加账号' }).click();
-    else {
-      await row('测试账号 A').getByRole('button', { name: '测试账号 A 更多操作' }).click();
-      await row('测试账号 A').getByRole('button', { name: /重新授权/ }).click();
+    check(
+      (await row("测试账号 B").locator(".quota-heading strong").first().innerText()) === "40%",
+      "外部换号后身份与额度同步",
+    );
+    check(
+      (await row("测试账号 A").locator(".quota-heading strong").first().innerText()) === "70%",
+      "旧账号没有串入新账号额度",
+    );
+
+    await page.evaluate(() => {
+      window.__hubTest.state.active = window.__hubTest.a;
+      window.__hubTest.advance(11 * 60_000);
+      window.__hubTest.emit("background-refresh-clock");
+    });
+    await page.waitForFunction(
+      () => document.querySelector(".account-row.active h3")?.textContent === "测试账号 A",
+    );
+    await settled();
+    check(
+      (await row("测试账号 A").locator(".quota-heading strong").first().innerText()) === "70%",
+      "后台时钟触发时重新识别外部换号",
+    );
+
+    check(
+      await page.evaluate(
+        () => window.__hubTest.state.currentBackground && window.__hubTest.state.savedBackground,
+      ),
+      "后台刷新使用轻量查询模式",
+    );
+
+    await page.goto(`${base}/?scenario=auth-error`);
+    await settled();
+    check(
+      (await row("测试账号 A").locator(".account-error").innerText()).includes("登录失效"),
+      "首次查询失败在当前卡片显示错误",
+    );
+    await row("测试账号 A").getByRole("button", { name: "重新授权", exact: true }).click();
+    await page.waitForFunction(() =>
+      [...document.querySelectorAll(".notice-bar")].some((el) =>
+        el.textContent.includes("当前登录和保险库已更新"),
+      ),
+    );
+    await settled();
+    check(
+      (await row("测试账号 A").locator(".quota-heading strong").first().innerText()) === "70%",
+      "重新授权完成后自动刷新并恢复额度",
+    );
+
+    await page.goto(`${base}/?scenario=concurrent-reauth`);
+    await page.waitForFunction(() => typeof window.__hubTest.state.releaseQuery === "function");
+    await row("测试账号 A").getByRole("button", { name: "测试账号 A 更多操作" }).click();
+    await row("测试账号 A")
+      .getByRole("button", { name: /重新授权/ })
+      .click();
+    await page.waitForFunction(
+      () =>
+        window.__hubTest.state.currentQueries >= 2 &&
+        document.querySelector(".account-row.active .quota-heading strong")?.textContent === "90%",
+    );
+    check(true, "授权完成与旧查询重叠时仍执行后续刷新");
+
+    await page.goto(`${base}/?scenario=recovery`);
+    await settled();
+    await row("测试账号 A").getByRole("button", { name: "测试账号 A 更多操作" }).click();
+    await row("测试账号 A").getByRole("button", { name: "仅切换账号" }).click();
+    await page.getByRole("button", { name: "确认切换", exact: true }).click();
+    await page.waitForFunction(
+      () => document.querySelector(".account-row.active h3")?.textContent === "测试账号 A",
+    );
+    await settled();
+    check(
+      (await row("测试账号 A").locator(".quota-heading strong").first().innerText()) === "70%",
+      "主认证异常时可通过已保存账号恢复",
+    );
+
+    await page.goto(`${base}/?scenario=stale`);
+    await settled();
+    check(
+      (await row("测试账号 A").locator(".sync-state").innerText()).includes("数据陈旧"),
+      "旧缓存明确标注数据陈旧",
+    );
+    check(
+      (await row("测试账号 A").locator(".quota-heading strong").first().innerText()) === "70%",
+      "网络失败保留最后成功额度",
+    );
+    await page.evaluate(() => {
+      window.__hubTest.state.mismatch = true;
+    });
+    await page.getByRole("button", { name: "刷新全部" }).click();
+    await settled();
+    check(
+      (await row("测试账号 B").locator(".account-error").innerText()).includes("额度与账号不一致"),
+      "错误归属的响应被拒绝",
+    );
+    check(
+      (await row("测试账号 B").locator(".quota-heading strong").first().innerText()) === "40%",
+      "错误归属响应不覆盖已有额度",
+    );
+    for (const scenario of ["cancel-login", "cancel-reauth"]) {
+      await page.goto(`${base}/?scenario=${scenario}`);
+      await settled();
+      if (scenario === "cancel-login") await page.getByRole("button", { name: "添加账号" }).click();
+      else {
+        await row("测试账号 A").getByRole("button", { name: "测试账号 A 更多操作" }).click();
+        await row("测试账号 A")
+          .getByRole("button", { name: /重新授权/ })
+          .click();
+      }
+      await page.getByRole("button", { name: "取消登录" }).click();
+      await page.waitForFunction(
+        () =>
+          !document.querySelector(".login-status") &&
+          [...document.querySelectorAll(".notice-bar")].some((el) => el.textContent.includes("登录已取消")),
+      );
+      check(await page.getByRole("button", { name: "添加账号" }).isEnabled(), `${scenario} 取消后解除操作锁定`);
+      check(
+        await page.evaluate(
+          () => window.__hubTest.state.active === window.__hubTest.a && window.__hubTest.state.switchCalls === 0,
+        ),
+        `${scenario} 保留当前账号`,
+      );
+      await page.waitForFunction(
+        () => ![...document.querySelectorAll(".notice-bar")].some((el) => el.textContent.includes("登录已取消")),
+      );
+      check(true, `${scenario} 完成提示自动消失`);
     }
-    await page.getByRole('button', { name: '取消登录' }).click();
-    await page.waitForFunction(() => !document.querySelector('.login-status') && [...document.querySelectorAll('.notice-bar')].some(el => el.textContent.includes('登录已取消')));
-    check(await page.getByRole('button', { name: '添加账号' }).isEnabled(), `${scenario} 取消后解除操作锁定`);
-    check(await page.evaluate(() => window.__hubTest.state.active === window.__hubTest.a && window.__hubTest.state.switchCalls === 0), `${scenario} 保留当前账号`);
-    await page.waitForFunction(() => ![...document.querySelectorAll('.notice-bar')].some(el => el.textContent.includes('登录已取消')));
-    check(true, `${scenario} 完成提示自动消失`);
+
+    await page.goto(`${base}/?scenario=saving-login`);
+    await settled();
+    await page.getByRole("button", { name: "添加账号" }).click();
+    await page.waitForFunction(() =>
+      document.querySelector(".login-status")?.textContent.includes("正在安全保存账号"),
+    );
+    check(await page.getByRole("button", { name: "取消登录" }).isDisabled(), "提交保存期间禁止取消");
+    await page.waitForTimeout(5200);
+    check(await page.locator(".login-status").isVisible(), "进行中的登录提示不会被完成提示计时器清除");
+    await page.evaluate(() => window.__hubTest.state.resolveLogin());
+    await page.waitForFunction(() => !document.querySelector(".login-status"));
+    await settled();
+
+    await page.goto(`${base}/?scenario=startup-recovery`);
+    await settled();
+    check((await page.locator(".recovery-status").innerText()).includes("请重试恢复"), "启动恢复异常有可操作提示");
+    await page.waitForTimeout(5200);
+    check(await page.locator(".recovery-status.error").isVisible(), "恢复异常不会定时消失");
+    await page.getByRole("button", { name: "重试恢复" }).click();
+    await page.waitForFunction(() =>
+      document.querySelector(".recovery-status")?.textContent.includes("还原上次有效登录"),
+    );
+    await settled();
+    check(
+      await page.evaluate(
+        () => window.__hubTest.state.recoveryCalls === 1 && window.__hubTest.state.restartCalls === 0,
+      ),
+      "恢复重试成功后不会自动重启",
+    );
+    await page.waitForFunction(() => !document.querySelector(".recovery-status"));
+    check(
+      await page.getByRole("button", { name: "重新启动 Codex", exact: true }).isVisible(),
+      "恢复成功提示自动消失，待重启入口仍保留",
+    );
+
+    await page.goto(`${base}/?scenario=restart-failure`);
+    await settled();
+    await row("测试账号 B").getByRole("button", { name: "切换并重启", exact: true }).click();
+    await page.getByRole("dialog").getByRole("button", { name: "切换并重启", exact: true }).click();
+    await page.waitForFunction(() =>
+      document.querySelector(".restart-status")?.textContent.includes("重启未完成"),
+    );
+    await settled();
+    check(
+      await page.evaluate(
+        () => window.__hubTest.state.savedQueries === 1 && window.__hubTest.state.currentQueries === 2,
+      ),
+      "切换完成只刷新目标账号",
+    );
+    check(
+      (await page.locator(".account-row.active h3").innerText()) === "测试账号 B",
+      "重启失败仍保留切换成功结果",
+    );
+    await page.waitForTimeout(5200);
+    check(
+      (await page.locator(".restart-status").innerText()).includes("重启未完成"),
+      "重启失败及重试入口持续保留",
+    );
+    await page.getByRole("button", { name: "重新启动 Codex", exact: true }).click();
+    check(await page.evaluate(() => window.__hubTest.state.restartCalls === 0), "单独重启在确认前不执行");
+    await page.getByRole("button", { name: "确认重启", exact: true }).click();
+    await page.waitForFunction(() =>
+      document.querySelector(".restart-status")?.textContent.includes("已检测到 Codex 启动"),
+    );
+    check(
+      await page.evaluate(
+        () => window.__hubTest.state.switchCalls === 1 && window.__hubTest.state.restartCalls === 1,
+      ),
+      "重试重启不重复切换账号",
+    );
+    await page.waitForFunction(() => !document.querySelector(".restart-status"));
+    check(true, "重启成功提示自动消失");
+    await page.goto(`${base}/?scenario=readonly`);
+    await page.getByRole("alert").filter({ hasText: "keyring" }).waitFor();
+    check(await page.getByRole("button", { name: "添加账号" }).isDisabled(), "其他认证存储下禁止写入");
+    check(
+      await page.evaluate(() => window.__hubTest.state.currentQueries + window.__hubTest.state.savedQueries === 0),
+      "只读模式不触发凭据查询",
+    );
+    await page.goto(`${base}/?scenario=pending`);
+    await settled();
+    check(
+      (await row("测试账号 B").innerText()).includes("身份待核验") &&
+        (await row("测试账号 B").getByRole("button", { name: "切换并重启" }).count()) === 0,
+      "旧账号身份不明时禁止切换",
+    );
+
+    await page.goto(`${base}/?scenario=close-timeout`);
+    await settled();
+    await row("测试账号 B").getByRole("button", { name: "切换并重启" }).click();
+    await page.getByRole("dialog").getByRole("checkbox").check();
+    await page.getByRole("dialog").getByRole("button", { name: "切换并重启" }).click();
+    await page.getByRole("button", { name: "强制关闭并切换" }).waitFor();
+    check(
+      await page.evaluate(
+        () => window.__hubTest.state.active === window.__hubTest.a && window.__hubTest.state.switchCalls === 1,
+      ),
+      "正常退出超时不会自动强制关闭",
+    );
+    await page.getByRole("button", { name: "强制关闭并切换" }).click();
+    await page.waitForFunction(() => window.__hubTest.state.active === window.__hubTest.b);
+    check(
+      await page.evaluate(() => window.__hubTest.state.force && window.__hubTest.state.offline),
+      "二次明确确认后才发送强制关闭，保留离线选择",
+    );
   }
-
-  await page.goto(`${base}/?scenario=saving-login`);
-  await settled();
-  await page.getByRole('button', { name: '添加账号' }).click();
-  await page.waitForFunction(() => document.querySelector('.login-status')?.textContent.includes('正在安全保存账号'));
-  check(await page.getByRole('button', { name: '取消登录' }).isDisabled(), '提交保存期间禁止取消');
-  await page.waitForTimeout(5200);
-  check(await page.locator('.login-status').isVisible(), '进行中的登录提示不会被完成提示计时器清除');
-  await page.evaluate(() => window.__hubTest.state.resolveLogin());
-  await page.waitForFunction(() => !document.querySelector('.login-status'));
-  await settled();
-
-  await page.goto(`${base}/?scenario=startup-recovery`);
-  await settled();
-  check((await page.locator('.recovery-status').innerText()).includes('请重试恢复'), '启动恢复异常有可操作提示');
-  await page.waitForTimeout(5200);
-  check(await page.locator('.recovery-status.error').isVisible(), '恢复异常不会定时消失');
-  await page.getByRole('button', { name: '重试恢复' }).click();
-  await page.waitForFunction(() => document.querySelector('.recovery-status')?.textContent.includes('还原上次有效登录'));
-  await settled();
-  check(await page.evaluate(() => window.__hubTest.state.recoveryCalls === 1 && window.__hubTest.state.restartCalls === 0), '恢复重试成功后不会自动重启');
-  await page.waitForFunction(() => !document.querySelector('.recovery-status'));
-  check(await page.getByRole('button', { name: '重新启动 Codex', exact: true }).isVisible(), '恢复成功提示自动消失，待重启入口仍保留');
-
-  await page.goto(`${base}/?scenario=restart-failure`);
-  await settled();
-  await row('测试账号 B').getByRole('button', { name: '切换并重启', exact: true }).click();
-  await page.getByRole('dialog').getByRole('button', { name: '切换并重启', exact: true }).click();
-  await page.waitForFunction(() => document.querySelector('.restart-status')?.textContent.includes('重启未完成'));
-  await settled();
-  check(await page.evaluate(()=>window.__hubTest.state.savedQueries===1 && window.__hubTest.state.currentQueries===2),'切换完成只刷新目标账号');
-  check(await page.locator('.account-row.active h3').innerText() === '测试账号 B', '重启失败仍保留切换成功结果');
-  await page.waitForTimeout(5200);
-  check((await page.locator('.restart-status').innerText()).includes('重启未完成'), '重启失败及重试入口持续保留');
-  await page.getByRole('button', { name: '重新启动 Codex', exact: true }).click();
-  check(await page.evaluate(() => window.__hubTest.state.restartCalls === 0), '单独重启在确认前不执行');
-  await page.getByRole('button', { name: '确认重启', exact: true }).click();
-  await page.waitForFunction(() => document.querySelector('.restart-status')?.textContent.includes('已检测到 Codex 启动'));
-  check(await page.evaluate(() => window.__hubTest.state.switchCalls === 1 && window.__hubTest.state.restartCalls === 1), '重试重启不重复切换账号');
-  await page.waitForFunction(() => !document.querySelector('.restart-status'));
-  check(true, '重启成功提示自动消失');
-  await page.goto(`${base}/?scenario=readonly`);
-  await page.getByRole('alert').filter({ hasText: 'keyring' }).waitFor();
-  check(await page.getByRole('button',{name:'添加账号'}).isDisabled(), '其他认证存储下禁止写入');
-  check(await page.evaluate(()=>window.__hubTest.state.currentQueries + window.__hubTest.state.savedQueries === 0),'只读模式不触发凭据查询');
-  await page.goto(`${base}/?scenario=pending`);
-  await settled();
-  check((await row('测试账号 B').innerText()).includes('身份待核验') && await row('测试账号 B').getByRole('button',{name:'切换并重启'}).count()===0,'旧账号身份不明时禁止切换');
-
-  await page.goto(`${base}/?scenario=close-timeout`);
-  await settled();
-  await row('测试账号 B').getByRole('button',{name:'切换并重启'}).click();
-  await page.getByRole('dialog').getByRole('checkbox').check();
-  await page.getByRole('dialog').getByRole('button',{name:'切换并重启'}).click();
-  await page.getByRole('button',{name:'强制关闭并切换'}).waitFor();
-  check(await page.evaluate(()=>window.__hubTest.state.active===window.__hubTest.a && window.__hubTest.state.switchCalls===1),'正常退出超时不会自动强制关闭');
-  await page.getByRole('button',{name:'强制关闭并切换'}).click();
-  await page.waitForFunction(()=>window.__hubTest.state.active===window.__hubTest.b);
-  check(await page.evaluate(()=>window.__hubTest.state.force && window.__hubTest.state.offline),'二次明确确认后才发送强制关闭，保留离线选择');
   await page.goto(`${base}/?scenario=groups`);
   await settled();
-  const current=row('测试账号 A');
-  check((await current.innerText()).includes('研发空间'),'显示工作区名称');
-  check(await current.locator('.quota-group').first().locator('.quota-block').count()===1,'单窗口不会展示虚构的第二组');
-  await current.locator('summary').click();
-  const detail=await current.locator('details').innerText();
-  check(['example-model','模型专属','0%','已达到使用上限','1 周额度'].every(x=>detail.includes(x)),'附加模型额度、周窗口及受限原因');
-  await page.waitForFunction(()=>window.__hubTest.state.tray?.quota.includes('70%'));
-  check(await page.evaluate(()=>!window.__hubTest.state.tray.quota.includes('缓存')),'托盘同步实时剩余额度');
-  await page.getByRole('button',{name:'运行诊断'}).click();
-  await page.getByText('隔离握手通过').waitFor();
-  check((await page.getByRole('dialog').innerText()).includes('工作区已核对'),'诊断显示握手和服务端身份核验');
-  await page.keyboard.press('Escape');
-  await page.getByRole('dialog').waitFor({state:'hidden'});
-  const toggle=page.locator('.alert-toggle input');
-  check(!await toggle.isChecked(),'通知默认关闭');
+  const current = row("测试账号 A");
+  check((await current.innerText()).includes("研发空间"), "显示工作区名称");
+  check(
+    (await current.locator(".quota-group").first().locator(".quota-block").count()) === 1,
+    "单窗口不会展示虚构的第二组",
+  );
+  await current.locator("summary").click();
+  const detail = await current.locator("details").innerText();
+  check(
+    ["example-model", "模型专属", "0%", "已达到使用上限", "1 周额度"].every((x) => detail.includes(x)),
+    "附加模型额度、周窗口及受限原因",
+  );
+  await page.waitForFunction(() => window.__hubTest.state.tray?.quota.includes("70%"));
+  check(await page.evaluate(() => !window.__hubTest.state.tray.quota.includes("缓存")), "托盘同步实时剩余额度");
+  await page.getByRole("button", { name: "运行诊断" }).click();
+  await page.getByText("隔离握手通过").waitFor();
+  check((await page.getByRole("dialog").innerText()).includes("工作区已核对"), "诊断显示握手和服务端身份核验");
+  await page.keyboard.press("Escape");
+  await page.getByRole("dialog").waitFor({ state: "hidden" });
+  await settings();
+  const toggle = page.getByRole("dialog").getByRole("checkbox", { name: /额度提醒/ });
+  check(!(await toggle.isChecked()), "通知默认关闭");
   await toggle.check();
-  const sync=async(level,allowed)=>{
-    await page.evaluate(([n,v])=>{window.__hubTest.state.level=n;window.__hubTest.state.allowed=v;},[level,allowed]);
-    await page.getByRole('button',{name:/刷新全部/}).click();
+  await closePanel();
+  const sync = async (level, allowed) => {
+    await page.evaluate(
+      ([n, v]) => {
+        window.__hubTest.state.level = n;
+        window.__hubTest.state.allowed = v;
+      },
+      [level, allowed],
+    );
+    await page.getByRole("button", { name: /刷新全部/ }).click();
     await settled();
   };
-  await sync(10,true); await sync(8,true);
-  await sync(0,false); await sync(90,false);
-  check(await page.evaluate(()=>window.__hubTest.state.notifications.join(',')==='low,blocked'),'低额度只提醒一次，比例上升不误报恢复');
-  await sync(90,true);
-  await page.waitForFunction(()=>window.__hubTest.state.notifications.includes('recovered'));
-  check(await page.evaluate(()=>window.__hubTest.state.notifications.length===3),'仅服务端明确恢复时发送恢复通知');
-  await page.setViewportSize({width:760,height:600});
-  check(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),'最小窗口宽度下无横向溢出');
+  await sync(10, true);
+  await sync(8, true);
+  await sync(0, false);
+  await sync(90, false);
+  check(
+    await page.evaluate(() => window.__hubTest.state.notifications.join(",") === "low,blocked"),
+    "低额度只提醒一次，比例上升不误报恢复",
+  );
+  await sync(90, true);
+  await page.waitForFunction(() => window.__hubTest.state.notifications.includes("recovered"));
+  check(
+    await page.evaluate(() => window.__hubTest.state.notifications.length === 3),
+    "仅服务端明确恢复时发送恢复通知",
+  );
+  await page.setViewportSize({ width: 760, height: 600 });
+  check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "最小窗口宽度下无横向溢出");
+  await settings();
   await toggle.uncheck();
+  const tracking = page.getByRole("dialog").getByRole("checkbox", { name: /记录额度历史/ });
+  check(
+    !(await tracking.isChecked()) && !(await page.evaluate(() => localStorage.getItem("hub-history"))),
+    "默认不记录历史",
+  );
+  await tracking.check();
+  await closePanel();
+  await sync(30, true);
+  await page.evaluate(() => window.__hubTest.advance(6 * 60000));
+  await sync(20, true);
+  await page.getByRole("button", { name: "额度趋势" }).click();
+  await page.getByText(/共 2 次采样/).waitFor();
+  check(
+    await page
+      .locator(".legend")
+      .innerText()
+      .then((x) => x.includes("20%")),
+    "趋势显示当前采样",
+  );
+  await page.getByRole("slider").focus();
+  await page.keyboard.press("Home");
+  check((await page.locator(".legend").innerText()).includes("30%"), "可回看前一次采样");
+  await capture("trend");
+  await closePanel();
+  const search = page.getByRole("searchbox");
+  await search.fill("研发空间");
+  check((await page.locator(".account-row").count()) === 1, "工作区名称搜索");
+  await search.fill("");
+  await page.getByLabel("排序方式").selectOption("remaining");
+  check((await page.locator(".account-row h3").first().innerText()) === "测试账号 B", "按剩余额度排序");
+  await current.getByRole("button", { name: /更多操作/ }).click();
+  await page.getByRole("button", { name: "设置分组" }).click();
+  await page.getByPlaceholder("输入分组名称").fill("项目组");
+  await page.getByRole("button", { name: "保存分组" }).click();
+  await page.getByRole("button", { name: /项目组/ }).click();
+  check((await page.locator(".account-row").count()) === 1, "分组筛选");
+  await page.reload();
+  await settled();
+  check((await page.locator(".group-label").innerText()) === "项目组", "账号分组重启后保留");
+  await page.getByRole("button", { name: /项目组/ }).click();
+  await page.getByRole("button", { name: "管理分组" }).click();
+  await page.getByRole("button", { name: "移除分组" }).click();
+  await page.getByRole("button", { name: "确认移除" }).click();
+  check(
+    (await page.locator(".account-row").count()) === 2 && !(await page.locator(".group-label").count()),
+    "移除分组不删除账号",
+  );
+  await settings();
+  await tracking.uncheck();
+  await page.getByRole("button", { name: "清空历史" }).click();
+  await page.getByRole("button", { name: "确认清空" }).click();
+  await closePanel();
+  check(await page.evaluate(() => !localStorage.getItem("hub-history")), "关闭记录后清空所有历史");
+  await page.setViewportSize({ width: 1120, height: 760 });
+  await current.locator("summary").click();
+  await capture("expanded");
+  await page.getByRole("button", { name: "切换到深色模式" }).click();
+  await page.waitForFunction(() => document.documentElement.dataset.theme === "dark");
+  await page.waitForTimeout(250);
+  check(await page.evaluate(() => {
+    const foreground = getComputedStyle(document.querySelector(".account-title h3")).color;
+    const background = getComputedStyle(document.querySelector(".account-row")).backgroundColor;
+    const luminance = value => value.match(/\d+/g).slice(0,3).reduce((sum, channel, i) => {
+      const v = Number(channel)/255;
+      return sum + [0.2126,0.7152,0.0722][i] * (v<=0.04045 ? v/12.92 : ((v+0.055)/1.055)**2.4);
+    },0);
+    return (luminance(foreground)+0.05)/(luminance(background)+0.05) >= 4.5;
+  }),"深色模式账号标题保持可读对比度");
+  await capture("dark");
   assert.deepEqual(errors, [], "浏览器没有未捕获异常");
 } finally {
   await browser?.close();
-  await new Promise(resolve => server.close(resolve));
+  await new Promise((resolve) => server.close(resolve));
 }
