@@ -13,19 +13,36 @@ struct CacheFile {
     snapshots: HashMap<String, UsageSnapshot>,
 }
 
-pub struct UsageCache {
-    snapshots: tokio::sync::Mutex<HashMap<String, UsageSnapshot>>,
+#[derive(Clone)]
+pub struct UsageCache(std::sync::Arc<tokio::sync::Mutex<CacheState>>);
+
+struct CacheState {
+    snapshots: HashMap<String, UsageSnapshot>,
+    scheduled: bool,
+    dirty: bool,
+}
+
+impl CacheState {
+    fn persist(&mut self, dir: &Path) -> Result<(), String> {
+        if self.dirty {
+            write_cache(dir, &self.snapshots)?;
+            self.dirty = false;
+        }
+        Ok(())
+    }
 }
 
 impl UsageCache {
     pub fn load(data_dir: &Path) -> Self {
-        Self {
-            snapshots: tokio::sync::Mutex::new(load_snapshots(data_dir)),
-        }
+        Self(std::sync::Arc::new(tokio::sync::Mutex::new(CacheState {
+            snapshots: load_snapshots(data_dir),
+            scheduled: false,
+            dirty: false,
+        })))
     }
 
     pub async fn all(&self) -> HashMap<String, UsageSnapshot> {
-        self.snapshots.lock().await.clone()
+        self.0.lock().await.snapshots.clone()
     }
 
     pub async fn store(
@@ -37,21 +54,40 @@ impl UsageCache {
         if snapshot.account_id != account_id {
             return Err("额度快照与账号不一致，已拒绝缓存".into());
         }
-        let mut snapshots = self.snapshots.lock().await;
-        if snapshots
+        let mut state = self.0.lock().await;
+        if state
+            .snapshots
             .get(&account_id)
             .is_some_and(|current| current.captured_at > snapshot.captured_at)
         {
             return Ok(());
         }
-        snapshots.insert(account_id, snapshot);
-        write_cache(data_dir, &snapshots)
+        state.snapshots.insert(account_id, snapshot);
+        state.dirty = true;
+        if !state.scheduled {
+            state.scheduled = true;
+            let cache = self.clone();
+            let dir = data_dir.to_owned();
+            // Never delay the account result or hold a query slot while waiting for a batch.
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+                let mut state = cache.0.lock().await;
+                state.scheduled = false;
+                let _ = state.persist(&dir);
+            });
+        }
+        Ok(())
+    }
+
+    pub async fn flush(&self, dir: &Path) -> Result<(), String> {
+        self.0.lock().await.persist(dir)
     }
 
     pub async fn remove(&self, data_dir: &Path, account_id: &str) -> Result<(), String> {
-        let mut snapshots = self.snapshots.lock().await;
-        snapshots.remove(account_id);
-        write_cache(data_dir, &snapshots)
+        let mut state = self.0.lock().await;
+        state.snapshots.remove(account_id);
+        state.dirty = true;
+        state.persist(data_dir)
     }
 }
 
@@ -84,9 +120,15 @@ fn read_cache(data_dir: &Path) -> Result<HashMap<String, UsageSnapshot>, String>
 }
 
 fn write_cache(data_dir: &Path, snapshots: &HashMap<String, UsageSnapshot>) -> Result<(), String> {
-    let bytes = serde_json::to_vec_pretty(&CacheFile {
+    let mut snapshots = snapshots.clone();
+    for snapshot in snapshots.values_mut() {
+        if let Some(account) = snapshot.account.as_mut() {
+            account.workspace_name = None;
+        }
+    }
+    let bytes = serde_json::to_vec(&CacheFile {
         version: CACHE_VERSION,
-        snapshots: snapshots.clone(),
+        snapshots,
     })
     .map_err(|error| error.to_string())?;
     atomic_write(&cache_path(data_dir), &bytes)
@@ -154,7 +196,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app_server::{AccountInfo, LimitWindow};
+    use crate::quota::{AccountInfo, LimitWindow};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn test_dir(name: &str) -> PathBuf {
@@ -172,6 +214,7 @@ mod tests {
         UsageSnapshot {
             account_id: "aaaaaaaaaaaaaaaaaaaaaaaa".into(),
             account: Some(AccountInfo {
+                workspace_name: Some("private workspace".to_string()),
                 account_type: Some("chatgpt".to_string()),
                 email: Some("a***@example.com".to_string()),
                 plan_type: Some("plus".to_string()),
@@ -185,6 +228,10 @@ mod tests {
             secondary: None,
             rate_limit_reached_type: None,
             reset_credits_available: Some(2),
+            groups: vec![],
+            ordinary_usage_allowed: None,
+            user_verified: false,
+            workspace_verified: false,
             captured_at,
         }
     }
@@ -197,6 +244,11 @@ mod tests {
         write_cache(&dir, &snapshots).unwrap();
         let loaded = read_cache(&dir).unwrap();
         assert_eq!(loaded["aaaaaaaaaaaaaaaaaaaaaaaa"].captured_at, 42);
+        assert!(
+            !fs::read_to_string(cache_path(&dir))
+                .unwrap()
+                .contains("private workspace")
+        );
         assert_eq!(
             loaded["aaaaaaaaaaaaaaaaaaaaaaaa"]
                 .account
@@ -205,6 +257,30 @@ mod tests {
             Some("a***@example.com")
         );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn batches_results_and_does_not_resurrect_deleted_entries() {
+        tauri::async_runtime::block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = UsageCache::load(dir.path());
+            let a = snapshot(10);
+            let mut b = snapshot(11);
+            b.account_id = "bbbbbbbbbbbbbbbbbbbbbbbb".into();
+            for s in [a.clone(), b.clone()] {
+                cache
+                    .store(dir.path(), s.account_id.clone(), s)
+                    .await
+                    .unwrap();
+            }
+            assert!(cache.0.lock().await.scheduled);
+            assert_eq!(cache.all().await.len(), 2);
+            cache.remove(dir.path(), &a.account_id).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(260)).await;
+            let loaded = read_cache(dir.path()).unwrap();
+            assert!(!loaded.contains_key(&a.account_id));
+            assert_eq!(loaded[&b.account_id].captured_at, 11);
+        });
     }
 
     #[test]
@@ -267,6 +343,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(cache.all().await[&account_id].captured_at, 100);
+            cache.flush(&dir).await.unwrap();
             fs::remove_dir_all(dir).unwrap();
         });
     }

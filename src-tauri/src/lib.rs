@@ -1,7 +1,12 @@
 mod app_server;
+#[cfg(windows)]
+mod auth_file;
 mod child_process;
 mod codex_desktop;
+mod compatibility;
+mod identity;
 mod login;
+mod quota;
 mod recovery;
 mod runtime;
 mod usage_cache;
@@ -71,6 +76,31 @@ fn login_phase(
 struct OperationState {
     gate: tokio::sync::RwLock<()>,
     query_slots: tokio::sync::Semaphore,
+    queries: Mutex<std::collections::HashSet<String>>,
+}
+
+struct QueryGuard<'a>(&'a OperationState, String);
+
+impl OperationState {
+    fn claim(&self, id: String) -> Result<QueryGuard<'_>, String> {
+        if !self
+            .queries
+            .lock()
+            .map_err(|_| "额度查询状态不可用")?
+            .insert(id.clone())
+        {
+            return Err("该账号已有查询正在进行，请稍后刷新".into());
+        }
+        Ok(QueryGuard(self, id))
+    }
+}
+
+impl Drop for QueryGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut queries) = self.0.queries.lock() {
+            queries.remove(&self.1);
+        }
+    }
 }
 
 struct TrayState {
@@ -84,6 +114,7 @@ impl Default for OperationState {
         Self {
             gate: tokio::sync::RwLock::new(()),
             query_slots: tokio::sync::Semaphore::new(MAX_CONCURRENT_USAGE_QUERIES),
+            queries: Mutex::default(),
         }
     }
 }
@@ -115,18 +146,20 @@ struct RestartResult {
 
 #[tauri::command]
 async fn restart_codex(
+    force: bool,
     operation_state: tauri::State<'_, OperationState>,
 ) -> Result<RestartResult, String> {
     let _guard = operation_state.gate.write().await;
-    let result = perform_restart().await;
+    compatibility::writable(&runtime::codex_home()?)?;
+    let result = perform_restart(force).await;
     Ok(RestartResult {
         succeeded: result.is_ok(),
         warning: result.err(),
     })
 }
 
-async fn perform_restart() -> Result<codex_desktop::RestartOutcome, String> {
-    tokio::task::spawn_blocking(codex_desktop::restart)
+async fn perform_restart(force: bool) -> Result<codex_desktop::RestartOutcome, String> {
+    tokio::task::spawn_blocking(move || codex_desktop::restart(force))
         .await
         .map_err(|_| "Codex 重启任务异常，请重试启动".to_string())?
 }
@@ -136,6 +169,7 @@ async fn perform_restart() -> Result<codex_desktop::RestartOutcome, String> {
 struct AccountList {
     accounts: Vec<SavedAccount>,
     current_account_id: Option<String>,
+    access: compatibility::Access,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -149,7 +183,12 @@ struct UsageQueryError {
 impl From<String> for UsageQueryError {
     fn from(message: String) -> Self {
         let normalized = message.to_lowercase();
-        let (code, reauth_required) = if normalized.contains("查询期间账号已变化") {
+        let (code, reauth_required) = if normalized.contains("只读模式")
+            || normalized.contains("不兼容")
+            || normalized.contains("未返回可识别")
+        {
+            ("incompatible", false)
+        } else if normalized.contains("查询期间账号已变化") {
             ("account_changed", false)
         } else if [
             "认证文件",
@@ -214,16 +253,33 @@ impl From<String> for UsageQueryError {
 }
 
 #[tauri::command]
-fn discover_runtime() -> Result<RuntimeInfo, String> {
-    runtime::discover_runtime()
+async fn discover_runtime() -> Result<RuntimeInfo, String> {
+    tokio::task::spawn_blocking(runtime::discover_runtime)
+        .await
+        .map_err(|_| "Codex 运行时检测失败")?
 }
 
 #[tauri::command]
-fn update_tray_current_account(app: tauri::AppHandle, label: Option<String>) -> Result<(), String> {
+fn update_tray_current_account(
+    app: tauri::AppHandle,
+    label: Option<String>,
+    quota: Option<String>,
+) -> Result<(), String> {
     let label = label
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "未识别当前账号".to_string());
+    let clip = |s: &str, n: usize| {
+        s.chars()
+            .filter(|c| !c.is_control())
+            .take(n)
+            .collect::<String>()
+    };
+    let label = clip(&label, 28);
+    let label = match quota {
+        Some(summary) if !summary.is_empty() => format!("{label} · {}", clip(&summary, 70)),
+        _ => label,
+    };
     let menu_label = label.replace('&', "&&");
     let tray_state = app.state::<TrayState>();
     tray_state
@@ -237,19 +293,124 @@ fn update_tray_current_account(app: tauri::AppHandle, label: Option<String>) -> 
 }
 
 #[tauri::command]
+fn notify_quota(app: tauri::AppHandle, kind: Alert) -> Result<(), String> {
+    let message = match kind {
+        Alert::Low => "当前账号有额度窗口剩余不超过 10%，请查看看板。",
+        Alert::Blocked => "服务端报告当前账号的常规额度暂不可用。",
+        Alert::Recovered => "服务端已确认当前账号的常规额度恢复可用。",
+    };
+    #[cfg(windows)]
+    tauri_winrt_notification::Toast::new(&app.config().identifier)
+        .title("Codex Account Hub")
+        .text1(message)
+        .show()
+        .map_err(|_| "无法发送系统通知，请检查 Windows 通知设置".to_string())?;
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Alert {
+    Low,
+    Blocked,
+    Recovered,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Diagnostics {
+    version: &'static str,
+    cli: Option<String>,
+    source: Option<&'static str>,
+    login: bool,
+    handshake: bool,
+    desktop: bool,
+    mode: &'static str,
+    reason: Option<String>,
+    pending: usize,
+    error: Option<String>,
+    concurrency: usize,
+}
+
+#[tauri::command]
+async fn diagnose_environment(
+    app: tauri::AppHandle,
+    operation_state: tauri::State<'_, OperationState>,
+) -> Result<Diagnostics, String> {
+    let _slot = operation_state
+        .query_slots
+        .acquire()
+        .await
+        .map_err(|_| "检查队列不可用")?;
+    let _guard = operation_state.gate.read().await;
+    let access = compatibility::inspect(&runtime::codex_home()?);
+    let data_dir = app.path().app_data_dir().map_err(|_| "应用目录不可用")?;
+    let pending = vault::list_accounts(&data_dir)?
+        .iter()
+        .filter(|r| r.identity_pending)
+        .count();
+    let mut report = Diagnostics {
+        version: env!("CARGO_PKG_VERSION"),
+        cli: None,
+        source: None,
+        login: false,
+        handshake: false,
+        desktop: runtime::desktop_available(),
+        mode: access.mode,
+        reason: access.reason,
+        pending,
+        error: None,
+        concurrency: MAX_CONCURRENT_USAGE_QUERIES,
+    };
+    match tokio::task::spawn_blocking(runtime::redetect)
+        .await
+        .map_err(|_| "运行环境检测中断")?
+    {
+        Ok(runtime) => {
+            report.cli = Some(runtime.codex_version);
+            report.source = Some(runtime.source);
+            report.login = runtime.can_login;
+            match app_server::diagnose(&runtime.codex_path).await {
+                Ok(()) => report.handshake = true,
+                Err(_) => report.error = Some("隔离握手失败，请检查 CLI 版本和临时目录权限".into()),
+            }
+        }
+        Err(e) => report.error = Some(e),
+    }
+    Ok(report)
+}
+
+#[tauri::command]
 async fn query_current_usage(
+    background: Option<bool>,
+    expected_id: Option<String>,
     app: tauri::AppHandle,
     operation_state: tauri::State<'_, OperationState>,
     usage_cache: tauri::State<'_, UsageCache>,
 ) -> Result<UsageSnapshot, UsageQueryError> {
-    let _guard = operation_state.gate.read().await;
     let _query_slot = operation_state
         .query_slots
         .acquire()
         .await
         .map_err(|_| "额度查询队列已关闭".to_string())?;
-    let runtime = runtime::discover_runtime()?;
-    let snapshot = app_server::query_usage(&runtime.codex_path, &runtime.codex_home).await?;
+    let _guard = operation_state.gate.read().await;
+    let runtime = discover_runtime().await?;
+    compatibility::writable(&runtime.codex_home)?;
+    let current = vault::current_account_id(&runtime.codex_home)?;
+    if expected_id.as_ref().is_some_and(|id| id != &current) {
+        return Err("查询期间账号已变化，请重新刷新".to_string().into());
+    }
+    let _query = operation_state.claim(current.clone())?;
+    let snapshot = app_server::query_usage_owned(
+        &runtime.codex_path,
+        &runtime.codex_home,
+        false,
+        background.unwrap_or(false),
+    )
+    .await?;
+    if snapshot.account_id != current {
+        return Err("查询期间账号已变化，请重新刷新".to_string().into());
+    }
     if let Ok(data_dir) = app.path().app_data_dir() {
         let _ = usage_cache
             .store(&data_dir, snapshot.account_id.clone(), snapshot.clone())
@@ -276,7 +437,8 @@ async fn list_saved_accounts(
         .path()
         .app_data_dir()
         .map_err(|error| error.to_string())?;
-    let active_id = vault::current_account_id(&codex_home).ok();
+    let access = compatibility::inspect(&codex_home);
+    let active_id = access.current.clone();
     let mut accounts = vault::list_accounts(&data_dir)?;
     for account in &mut accounts {
         account.is_active = active_id.as_deref() == Some(account.id.as_str());
@@ -284,6 +446,7 @@ async fn list_saved_accounts(
     Ok(AccountList {
         accounts,
         current_account_id: active_id,
+        access,
     })
 }
 
@@ -294,11 +457,16 @@ async fn import_current_account(
     label: Option<String>,
 ) -> Result<SavedAccount, String> {
     let _guard = operation_state.gate.write().await;
-    let runtime = runtime::discover_runtime()?;
-    let account = app_server::query_usage(&runtime.codex_path, &runtime.codex_home)
-        .await
-        .ok()
-        .and_then(|snapshot| snapshot.account);
+    let runtime = discover_runtime().await?;
+    compatibility::writable(&runtime.codex_home)?;
+    let verified =
+        app_server::verify_account(&runtime.codex_path, &runtime.codex_home, false).await?;
+    let _commit = compatibility::commit_lock(&runtime.codex_home)?;
+    compatibility::writable(&runtime.codex_home)?;
+    if vault::current_account_id(&runtime.codex_home)? != verified.account_id {
+        return Err("当前登录已变化，请重新导入".into());
+    }
+    let account = verified.account;
     let data_dir = app
         .path()
         .app_data_dir()
@@ -308,41 +476,44 @@ async fn import_current_account(
 
 #[tauri::command]
 async fn query_saved_usage(
+    background: Option<bool>,
     app: tauri::AppHandle,
     operation_state: tauri::State<'_, OperationState>,
     usage_cache: tauri::State<'_, UsageCache>,
     account_id: String,
 ) -> Result<UsageSnapshot, UsageQueryError> {
-    let _guard = operation_state.gate.read().await;
     let _query_slot = operation_state
         .query_slots
         .acquire()
         .await
         .map_err(|_| "额度查询队列已关闭".to_string())?;
-    let runtime = runtime::discover_runtime()?;
+    let _guard = operation_state.gate.read().await;
+    let runtime = discover_runtime().await?;
+    compatibility::writable(&runtime.codex_home)?;
     let data_dir = app
         .path()
         .app_data_dir()
         .map_err(|error| error.to_string())?;
-    let isolated_home = vault::prepare_isolated_home(&data_dir, &account_id)?;
-    let query_result = app_server::query_usage_owned(
-        &runtime.codex_path,
-        isolated_home
-            .to_str()
-            .ok_or_else(|| "隔离运行目录不是有效路径".to_string())?,
-        true,
+    if compatibility::inspect(&runtime.codex_home)
+        .current
+        .as_deref()
+        == Some(&account_id)
+    {
+        return Err("查询期间账号已变化，请重新刷新".to_string().into());
+    }
+    let _query = operation_state.claim(account_id.clone())?;
+    let snapshot = query_isolated(
+        &runtime,
+        &data_dir,
+        &account_id,
+        background.unwrap_or(false),
     )
-    .await;
-    let cleanup_result = vault::finish_isolated_home(&data_dir, &account_id, &isolated_home);
-
-    let snapshot = match (query_result, cleanup_result) {
-        (Ok(snapshot), Ok(())) => Ok(snapshot),
-        (Err(query_error), Ok(())) => Err(query_error),
-        (Ok(_), Err(cleanup_error)) => Err(cleanup_error),
-        (Err(query_error), Err(cleanup_error)) => Err(format!(
-            "{query_error}；同时清理隔离认证状态失败：{cleanup_error}"
-        )),
-    }?;
+    .await?;
+    if snapshot.account_id != account_id
+        || compatibility::inspect(&runtime.codex_home).current.as_ref() == Some(&account_id)
+    {
+        return Err("查询期间账号已变化，请重新刷新".to_string().into());
+    }
     let _ = usage_cache
         .store(&data_dir, account_id, snapshot.clone())
         .await;
@@ -360,11 +531,16 @@ async fn add_account_with_login(
     let session = login_state.begin(request_id)?;
     login_phase(&app, &session, "queued")?;
     let _guard = session.wait(operation_state.gate.write()).await?;
-    let runtime = runtime::discover_runtime()?;
+    let runtime = discover_runtime().await?;
+    compatibility::writable(&runtime.codex_home)?;
     let data_dir = app
         .path()
         .app_data_dir()
         .map_err(|error| error.to_string())?;
+    if !runtime.can_login {
+        return Err("当前 Codex 不支持所需的登录流程".into());
+    }
+    recovery::ensure_no_pending(&data_dir)?;
     let login_home = create_login_home(&data_dir)?;
 
     let operation = async {
@@ -375,17 +551,21 @@ async fn add_account_with_login(
             .ok_or_else(|| "隔离登录目录不是有效路径".to_string())?;
         login_phase(&app, &session, "verifying")?;
         let account = session
-            .wait(app_server::query_usage_owned(
+            .wait(app_server::verify_account(
                 &runtime.codex_path,
                 home_text,
                 true,
             ))
-            .await?
-            .ok()
-            .and_then(|snapshot| snapshot.account);
+            .await??;
         recovery::ensure_idle(&login_home)?;
         login_phase(&app, &session, "saving")?;
-        vault::import_current(&data_dir, home_text, account, label)
+        let _commit = compatibility::commit_lock(&runtime.codex_home)?;
+        let id = vault::isolated_account_id(&login_home)?;
+        if id != account.account_id {
+            return Err("验证期间登录发生变化".into());
+        }
+        vault::ensure_new_login(&data_dir, &runtime.codex_home, &id)?;
+        vault::import_current(&data_dir, home_text, account.account, label)
     }
     .await;
     let cleanup = recovery::cleanup_login(&login_home).await;
@@ -410,17 +590,18 @@ async fn reauthorize_account(
     let session = login_state.begin(request_id)?;
     login_phase(&app, &session, "queued")?;
     let _guard = session.wait(operation_state.gate.write()).await?;
-    let runtime = runtime::discover_runtime()?;
+    let runtime = discover_runtime().await?;
+    compatibility::writable(&runtime.codex_home)?;
     let data_dir = app
         .path()
         .app_data_dir()
         .map_err(|error| error.to_string())?;
-    if !vault::list_accounts(&data_dir)?
-        .iter()
-        .any(|account| account.id == account_id)
-    {
-        return Err("找不到这个保险库账号".to_string());
+    vault::find_account(&data_dir, &account_id)?;
+    let expected = vault::read_optional_auth(&runtime.codex_home)?;
+    if !runtime.can_login {
+        return Err("当前 Codex 不支持所需的登录流程".into());
     }
+    recovery::ensure_no_pending(&data_dir)?;
     let login_home = create_login_home(&data_dir)?;
 
     let operation = async {
@@ -435,14 +616,12 @@ async fn reauthorize_account(
             .ok_or_else(|| "隔离登录目录不是有效路径".to_string())?;
         login_phase(&app, &session, "verifying")?;
         let account = session
-            .wait(app_server::query_usage_owned(
+            .wait(app_server::verify_account(
                 &runtime.codex_path,
                 home_text,
                 true,
             ))
-            .await?
-            .ok()
-            .and_then(|snapshot| snapshot.account);
+            .await??;
         recovery::ensure_idle(&login_home)?;
         login_phase(&app, &session, "saving")?;
         let (account, current_auth_updated) = vault::complete_reauthorization(
@@ -450,7 +629,8 @@ async fn reauthorize_account(
             &runtime.codex_home,
             &login_home,
             &account_id,
-            account,
+            account.account,
+            expected.as_deref(),
         )?;
         Ok(ReauthorizationOutcome {
             account,
@@ -474,6 +654,8 @@ async fn rename_saved_account(
         .path()
         .app_data_dir()
         .map_err(|error| error.to_string())?;
+    compatibility::writable(&runtime::codex_home()?)?;
+    recovery::ensure_no_pending(&data_dir)?;
     vault::rename_account(&data_dir, &account_id, &label)
 }
 
@@ -485,11 +667,14 @@ async fn delete_saved_account(
     account_id: String,
 ) -> Result<(), String> {
     let _guard = operation_state.gate.write().await;
-    let runtime = runtime::discover_runtime()?;
+    let runtime = discover_runtime().await?;
+    compatibility::writable(&runtime.codex_home)?;
     let data_dir = app
         .path()
         .app_data_dir()
         .map_err(|error| error.to_string())?;
+    let _commit = compatibility::commit_lock(&runtime.codex_home)?;
+    recovery::ensure_no_pending(&data_dir)?;
     let current_id = vault::current_account_id(&runtime.codex_home)?;
     vault::delete_account(&data_dir, &account_id, Some(&current_id))?;
     let _ = usage_cache.remove(&data_dir, &account_id).await;
@@ -502,22 +687,70 @@ async fn switch_saved_account(
     operation_state: tauri::State<'_, OperationState>,
     account_id: String,
     restart_codex: bool,
+    force: bool,
+    offline: bool,
 ) -> Result<SwitchOutcome, String> {
     let _guard = operation_state.gate.write().await;
-    let runtime = runtime::discover_runtime()?;
+    let runtime = discover_runtime().await?;
     let data_dir = app
         .path()
         .app_data_dir()
         .map_err(|error| error.to_string())?;
-
-    vault::save_current_before_switch(&data_dir, &runtime.codex_home, &account_id)?;
-    vault::activate_account(&data_dir, &account_id, &runtime.codex_home)?;
-    let account = vault::list_accounts(&data_dir)?
-        .into_iter()
-        .find(|account| account.id == account_id)
-        .ok_or_else(|| "切换成功，但账号索引中找不到目标账号".to_string())?;
-
-    if !restart_codex {
+    compatibility::writable(&runtime.codex_home)?;
+    recovery::ensure_no_pending(&data_dir)?;
+    let expected = vault::read_optional_auth(&runtime.codex_home)?;
+    let account = vault::find_account(&data_dir, &account_id)?;
+    if expected
+        .as_deref()
+        .and_then(|b| vault::auth_identity(b).ok())
+        .as_deref()
+        == Some(&account_id)
+    {
+        return Err("此账号已是当前登录，请刷新列表".into());
+    }
+    // Verify the target in isolation *before* asking a live desktop to close.
+    if offline {
+        vault::verify_saved_target(&data_dir, &account_id)?;
+    } else if query_isolated(&runtime, &data_dir, &account_id, false)
+        .await?
+        .account_id
+        != account_id
+    {
+        return Err("目标身份不一致，切换已取消".into());
+    }
+    if vault::read_optional_auth(&runtime.codex_home)? != expected {
+        return Err("验证期间登录已变化，请刷新后重试".into());
+    }
+    let closed = if restart_codex {
+        Some(
+            tokio::task::spawn_blocking(move || codex_desktop::close(force))
+                .await
+                .map_err(|_| "无法确认桌面端退出")??,
+        )
+    } else {
+        None
+    };
+    let home = runtime.codex_home;
+    let result = tokio::task::spawn_blocking(move || {
+        if restart_codex {
+            codex_desktop::ensure_stopped()?;
+        }
+        vault::checked_switch(&data_dir, &account_id, &home, expected)
+    })
+    .await
+    .map_err(|_| "切换任务中断，请检查并恢复")?;
+    if let Err(error) = result {
+        if let Some(closed) = closed
+            && closed.was_running()
+        {
+            let reopened = tokio::task::spawn_blocking(move || codex_desktop::launch(closed)).await;
+            if !matches!(reopened, Ok(Ok(_))) {
+                return Err(format!("{error}。桌面端未重新打开，请手动启动。"));
+            }
+        }
+        return Err(error);
+    }
+    let Some(closed) = closed else {
         return Ok(SwitchOutcome {
             account,
             restart_requested: false,
@@ -526,27 +759,34 @@ async fn switch_saved_account(
             processes_closed: 0,
             restart_warning: None,
         });
-    }
+    };
+    let was_running = closed.was_running();
+    let processes_closed = closed.count();
+    let restart_result = tokio::task::spawn_blocking(move || codex_desktop::launch(closed))
+        .await
+        .unwrap_or_else(|_| Err("桌面端启动任务异常，请重试启动".into()));
+    Ok(SwitchOutcome {
+        account,
+        restart_requested: true,
+        restart_succeeded: restart_result.is_ok(),
+        codex_was_running: was_running,
+        processes_closed,
+        restart_warning: restart_result.err(),
+    })
+}
 
-    let restart_result = perform_restart().await;
-    match restart_result {
-        Ok(restart) => Ok(SwitchOutcome {
-            account,
-            restart_requested: true,
-            restart_succeeded: true,
-            codex_was_running: restart.was_running,
-            processes_closed: restart.processes_closed,
-            restart_warning: None,
-        }),
-        Err(warning) => Ok(SwitchOutcome {
-            account,
-            restart_requested: true,
-            restart_succeeded: false,
-            codex_was_running: false,
-            processes_closed: 0,
-            restart_warning: Some(warning),
-        }),
-    }
+async fn query_isolated(
+    runtime: &RuntimeInfo,
+    data_dir: &std::path::Path,
+    account_id: &str,
+    background: bool,
+) -> Result<UsageSnapshot, String> {
+    let home = vault::prepare_isolated_home(data_dir, account_id)?;
+    let path = home.to_str().ok_or("隔离运行目录不是有效路径")?;
+    let result = app_server::query_usage_owned(&runtime.codex_path, path, true, background).await;
+    let cleanup = vault::finish_isolated_home(data_dir, account_id, &home)
+        .and_then(|_| recovery::cleanup_codex_temps(&home).map(|_| ()));
+    combine_operation_and_cleanup(result, cleanup)
 }
 
 fn create_login_home(data_dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
@@ -557,8 +797,9 @@ fn create_login_home(data_dir: &std::path::Path) -> Result<std::path::PathBuf, S
     let login_home = data_dir
         .join("login")
         .join(format!("{}-{nonce}", std::process::id()));
-    std::fs::create_dir_all(&login_home)
-        .map_err(|error| format!("无法创建隔离登录目录：{error}"))?;
+    recovery::checked_path(&login_home)?;
+    std::fs::create_dir_all(data_dir.join("login")).map_err(|_| "无法创建登录目录")?;
+    std::fs::create_dir(&login_home).map_err(|_| "无法创建独立的登录目录")?;
     Ok(login_home)
 }
 
@@ -584,6 +825,9 @@ async fn run_interactive_login(
     command
         .arg("login")
         .env("CODEX_HOME", login_home)
+        .current_dir(login_home)
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("CODEX_API_KEY")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -687,7 +931,13 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
                 app.state::<TrayState>()
                     .exiting
                     .store(true, Ordering::SeqCst);
-                app.exit(0);
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Ok(dir) = app.path().app_data_dir() {
+                        let _ = app.state::<UsageCache>().flush(&dir).await;
+                    }
+                    app.exit(0);
+                });
             }
             _ => {}
         })
@@ -745,13 +995,12 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if window.label() == "main" {
-                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                    if !window.state::<TrayState>().exiting.load(Ordering::SeqCst) {
-                        api.prevent_close();
-                        let _ = window.hide();
-                    }
-                }
+            if window.label() == "main"
+                && let tauri::WindowEvent::CloseRequested { api, .. } = event
+                && !window.state::<TrayState>().exiting.load(Ordering::SeqCst)
+            {
+                api.prevent_close();
+                let _ = window.hide();
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -761,6 +1010,8 @@ pub fn run() {
             cancel_login,
             restart_codex,
             update_tray_current_account,
+            notify_quota,
+            diagnose_environment,
             load_usage_cache,
             query_current_usage,
             list_saved_accounts,
@@ -779,6 +1030,16 @@ pub fn run() {
 #[cfg(test)]
 mod query_error_tests {
     use super::*;
+
+    #[test]
+    fn simultaneous_queries_cannot_share_one_account() {
+        let state = OperationState::default();
+        let a = state.claim("a".into()).unwrap();
+        assert!(state.claim("a".into()).is_err());
+        let _b = state.claim("b".into()).unwrap();
+        drop(a);
+        assert!(state.claim("a".into()).is_ok());
+    }
 
     #[test]
     fn classifies_actionable_usage_errors() {

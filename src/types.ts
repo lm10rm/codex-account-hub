@@ -1,4 +1,5 @@
 export interface AccountInfo {
+  workspaceName?: string | null;
   accountType: string | null;
   email: string | null;
   planType: string | null;
@@ -11,7 +12,21 @@ export interface LimitWindow {
   resetsAt: number | null;
 }
 
+export interface LimitGroup {
+  id: string;
+  name?: string | null;
+  model?: string | null;
+  primary: LimitWindow | null;
+  secondary: LimitWindow | null;
+  reason?: string | null;
+  spendControlReached?: boolean | null;
+}
+
 export interface UsageSnapshot {
+  groups?: LimitGroup[];
+  ordinaryUsageAllowed?: boolean | null;
+  userVerified?: boolean;
+  workspaceVerified?: boolean;
   accountId: string;
   account: AccountInfo | null;
   primary: LimitWindow | null;
@@ -24,11 +39,14 @@ export interface UsageSnapshot {
 export interface RuntimeInfo {
   codexPath: string;
   codexHome: string;
-  codexVersion: string | null;
+  codexVersion: string;
+  source: string;
+  canLogin: boolean;
 }
 
 export interface SavedAccount {
   id: string;
+  identityPending: boolean;
   label: string;
   email: string | null;
   planType: string | null;
@@ -48,6 +66,7 @@ export interface SwitchOutcome {
 export interface AccountList {
   accounts: SavedAccount[];
   currentAccountId: string | null;
+  access: { mode: string; reason: string | null };
 }
 
 export interface ReauthorizationOutcome {

@@ -1,11 +1,11 @@
-//! Own only the CLI processes launched by the hub, never the user's desktop application.
+//! Job ownership is limited to our CLI children. Desktop termination requires explicit consent.
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Identity {
     pub pid: u32,
     created: u64,
-    image: String,
+    pub(crate) image: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -127,27 +127,35 @@ mod win {
         if record.owner != current_owner && running(&record.owner)? {
             return Err("子进程仍由另一正在运行的管理器使用，请退出另一实例后重试恢复".into());
         }
+        stop_verified(&record.process)
+    }
+
+    pub fn stop_confirmed_desktop(identity: &Identity) -> Result<(), String> {
+        stop_verified(identity)
+    }
+
+    fn stop_verified(identity: &Identity) -> Result<(), String> {
         let Some(handle) = Handle::open(
-            record.process.pid,
+            identity.pid,
             PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZATION_SYNCHRONIZE | PROCESS_TERMINATE,
         )?
         else {
             return Ok(());
         };
         // Check through the same handle used to terminate, avoiding PID reuse between checks.
-        if !handle.running()? || handle.identity(record.process.pid)? != record.process {
+        if !handle.running()? || handle.identity(identity.pid)? != *identity {
             return Ok(());
         }
         if unsafe { TerminateProcess(handle.raw(), 1) } == 0 && handle.running()? {
             return Err(format!(
                 "无法结束遗留子进程 PID {}，请重试恢复",
-                record.process.pid
+                identity.pid
             ));
         }
         if unsafe { WaitForSingleObject(handle.raw(), 3000) } != WAIT_OBJECT_0 {
             return Err(format!(
                 "遗留子进程 PID {} 尚未退出，请重试恢复",
-                record.process.pid
+                identity.pid
             ));
         }
         Ok(())

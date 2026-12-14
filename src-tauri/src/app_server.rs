@@ -1,83 +1,108 @@
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::process::Stdio;
-use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdout, Command};
 use tokio::time::{Duration, timeout};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UsageSnapshot {
-    #[serde(default)]
-    pub account_id: String,
-    pub account: Option<AccountInfo>,
-    pub primary: Option<LimitWindow>,
-    pub secondary: Option<LimitWindow>,
-    pub rate_limit_reached_type: Option<String>,
-    pub reset_credits_available: Option<u64>,
-    pub captured_at: u64,
+use crate::quota::to_snapshot;
+pub use crate::quota::{AccountInfo, UsageSnapshot};
+#[cfg(test)]
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Read {
+    Account,
+    Full,
+    Background,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AccountInfo {
-    pub account_type: Option<String>,
-    pub email: Option<String>,
-    pub plan_type: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LimitWindow {
-    pub used_percent: Option<f64>,
-    pub remaining_percent: Option<f64>,
-    pub window_duration_mins: Option<u64>,
-    pub resets_at: Option<u64>,
-}
-
-pub async fn query_usage(codex_path: &str, codex_home: &str) -> Result<UsageSnapshot, String> {
-    query_usage_owned(codex_path, codex_home, false).await
+pub async fn diagnose(codex_path: &str) -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|_| "无法创建临时目录")?;
+    let home = dir.path().to_str().ok_or("临时目录无效")?;
+    let mut server = AppServerProcess::start(codex_path, home).await?;
+    let result = server.initialize(home).await;
+    server.stop().await?;
+    result
 }
 
 pub async fn query_usage_owned(
     codex_path: &str,
     codex_home: &str,
     isolated: bool,
+    background: bool,
 ) -> Result<UsageSnapshot, String> {
-    query_for_home(codex_home, async {
+    query_owned(
+        codex_path,
+        codex_home,
+        isolated,
+        if background {
+            Read::Background
+        } else {
+            Read::Full
+        },
+    )
+    .await
+}
+
+pub async fn verify_account(
+    codex_path: &str,
+    codex_home: &str,
+    isolated: bool,
+) -> Result<UsageSnapshot, String> {
+    query_owned(codex_path, codex_home, isolated, Read::Account).await
+}
+
+async fn query_owned(
+    codex_path: &str,
+    codex_home: &str,
+    isolated: bool,
+    mode: Read,
+) -> Result<UsageSnapshot, String> {
+    crate::compatibility::writable(codex_home)?;
+    let identity = crate::vault::current_identity(codex_home)?;
+    let snapshot = query_for_home(codex_home, async {
         let mut process = AppServerProcess::start(codex_path, codex_home).await?;
-        if isolated {
-            if let Err(error) = crate::recovery::record_child(
+        if isolated
+            && let Err(error) = crate::recovery::record_child(
                 std::path::Path::new(codex_home),
                 process.child.id().ok_or("查询进程已退出")?,
-            ) {
-                let _ = process.stop().await;
-                return Err(error);
-            }
+            )
+        {
+            let _ = process.stop().await;
+            return Err(error);
         }
-        let result = process.query().await;
+        let result = process.query(codex_home, &identity, mode).await;
         process.stop().await?;
         if isolated {
             crate::recovery::clear_child(std::path::Path::new(codex_home))?;
         }
         result
     })
-    .await
+    .await?;
+    if crate::vault::current_identity(codex_home)? != identity {
+        return Err("查询期间账号已变化，请重试".into());
+    }
+    Ok(snapshot)
 }
 
 async fn query_for_home(
     codex_home: &str,
     query: impl std::future::Future<Output = Result<UsageSnapshot, String>>,
 ) -> Result<UsageSnapshot, String> {
-    let before = crate::vault::current_account_id(codex_home)?;
+    let before = crate::vault::current_identity(codex_home)?;
     let result = query.await;
-    let after = crate::vault::current_account_id(codex_home).ok();
-    verify_query_identity(&before, after.as_deref())?;
+    let after = crate::vault::current_identity(codex_home).ok();
+    verify_query_identity(
+        &before.key,
+        after
+            .as_ref()
+            .filter(|a| **a == before)
+            .map(|a| a.key.as_str()),
+    )?;
     let mut snapshot = result?;
-    snapshot.account_id = before;
+    snapshot.account_id = before.key;
     Ok(snapshot)
 }
 
@@ -100,6 +125,9 @@ impl AppServerProcess {
         let mut child = Command::new(codex_path)
             .args(["app-server", "--stdio"])
             .env("CODEX_HOME", codex_home)
+            .current_dir(codex_home)
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("CODEX_API_KEY")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -134,7 +162,7 @@ impl AppServerProcess {
         })
     }
 
-    async fn query(&mut self) -> Result<UsageSnapshot, String> {
+    async fn initialize(&mut self, home: &str) -> Result<(), String> {
         self.send(json!({
             "method": "initialize",
             "id": 1,
@@ -148,9 +176,17 @@ impl AppServerProcess {
             }
         }))
         .await?;
-        self.wait_for_result(1).await?;
+        verify_home(&self.wait_for_result(1).await?, home)?;
         self.send(json!({ "method": "initialized", "params": {} }))
-            .await?;
+            .await
+    }
+    async fn query(
+        &mut self,
+        home: &str,
+        id: &crate::identity::Identity,
+        mode: Read,
+    ) -> Result<UsageSnapshot, String> {
+        self.initialize(home).await?;
 
         self.send(json!({
             "method": "account/read",
@@ -159,16 +195,30 @@ impl AppServerProcess {
         }))
         .await?;
         let account_result = self.wait_for_result(2).await?;
+        check_account(&account_result, id)?;
+        if mode == Read::Account {
+            return Ok(to_snapshot(&account_result, &Value::Null));
+        }
 
         self.send(json!({
             "method": "account/rateLimits/read",
             "id": 3,
-            "params": {}
+            "params": if mode == Read::Background {json!({"excludeResetCreditDetails":true})} else {json!({})}
         }))
         .await?;
-        let usage_result = self.wait_for_result(3).await?;
+        let usage_result = match self.wait_for_result(3).await {
+            Err(e) if mode == Read::Background && e == INVALID_PARAMS => {
+                self.send(json!({"method":"account/rateLimits/read","id":4,"params":{}}))
+                    .await?;
+                self.wait_for_result(4).await?
+            }
+            result => result?,
+        };
 
-        Ok(to_snapshot(&account_result, &usage_result))
+        verify_report(&usage_result, id)?;
+        let snapshot = to_snapshot(&account_result, &usage_result);
+        snapshot.validate()?;
+        Ok(snapshot)
     }
 
     async fn send(&mut self, message: Value) -> Result<(), String> {
@@ -193,7 +243,9 @@ impl AppServerProcess {
                     Ok(value) => value,
                     Err(_) => continue,
                 };
-                if message.get("id").and_then(Value::as_u64) != Some(id) {
+                if message.get("method").is_some()
+                    || message.get("id").and_then(Value::as_u64) != Some(id)
+                {
                     continue;
                 }
                 if let Some(error) = message.get("error") {
@@ -202,7 +254,7 @@ impl AppServerProcess {
                         .get("message")
                         .and_then(Value::as_str)
                         .unwrap_or("未知错误");
-                    return Err(format!("App Server 请求失败（{code:?}）：{text}"));
+                    return Err(safe_rpc_error(code, text));
                 }
                 return message
                     .get("result")
@@ -228,73 +280,89 @@ impl AppServerProcess {
     }
 }
 
-fn to_snapshot(account_result: &Value, usage_result: &Value) -> UsageSnapshot {
-    let account = account_result.get("account").map(|value| AccountInfo {
-        account_type: string(value, &["type"]),
-        email: string(value, &["email"]).map(|email| redact_email(&email)),
-        plan_type: string(value, &["planType", "plan_type"]),
-    });
-
-    let limits = usage_result
-        .get("rateLimits")
-        .or_else(|| usage_result.get("rate_limits"));
-    UsageSnapshot {
-        account_id: String::new(),
-        account,
-        primary: limits
-            .and_then(|value| value.get("primary"))
-            .and_then(parse_window),
-        secondary: limits
-            .and_then(|value| value.get("secondary"))
-            .and_then(parse_window),
-        rate_limit_reached_type: limits
-            .and_then(|value| string(value, &["rateLimitReachedType", "rate_limit_reached_type"])),
-        reset_credits_available: usage_result
-            .get("rateLimitResetCredits")
-            .or_else(|| usage_result.get("rate_limit_reset_credits"))
-            .and_then(|value| number_u64(value, &["availableCount", "available_count"])),
-        captured_at: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs(),
+fn verify_home(result: &Value, expected: &str) -> Result<(), String> {
+    let actual = result
+        .get("codexHome")
+        .and_then(Value::as_str)
+        .ok_or("Codex 协议不兼容：初始化缺少认证目录")?;
+    let resolve = |v: &str| std::fs::canonicalize(v).map_err(|_| "无法核对 Codex 认证目录");
+    if resolve(actual)? != resolve(expected)? {
+        return Err("App Server 使用了其他认证目录，已中止操作".into());
     }
+    Ok(())
 }
 
-fn parse_window(value: &Value) -> Option<LimitWindow> {
-    if value.is_null() {
-        return None;
+fn check_account(account: &Value, id: &crate::identity::Identity) -> Result<(), String> {
+    match account.get("account") {
+        Some(Value::Null) => return Err("未登录 ChatGPT，请重新授权".into()),
+        Some(v) if v.get("type").and_then(Value::as_str) == Some("chatgpt") => {}
+        _ => return Err("Codex 认证方式或协议不兼容，仅支持 ChatGPT 登录".into()),
     }
-    let used = number_f64(value, &["usedPercent", "used_percent"]);
-    Some(LimitWindow {
-        used_percent: used,
-        remaining_percent: used.map(|number| (100.0 - number).clamp(0.0, 100.0)),
-        window_duration_mins: number_u64(value, &["windowDurationMins", "window_duration_mins"]),
-        resets_at: number_u64(value, &["resetsAt", "resets_at"]),
-    })
+    verify_report(account, id)?;
+    verify_report(&account["account"], id)
 }
 
-fn string(value: &Value, keys: &[&str]) -> Option<String> {
-    keys.iter()
-        .find_map(|key| value.get(key).and_then(Value::as_str))
-        .map(ToOwned::to_owned)
+fn verify_report(value: &Value, id: &crate::identity::Identity) -> Result<(), String> {
+    for field in ["accountId", "account_id"] {
+        check_id(value, field, &id.workspace)?;
+    }
+    for field in ["userId", "user_id"] {
+        check_id(value, field, &id.user)?;
+    }
+    Ok(())
 }
 
-fn number_f64(value: &Value, keys: &[&str]) -> Option<f64> {
-    keys.iter()
-        .find_map(|key| value.get(key).and_then(Value::as_f64))
+fn check_id(value: &Value, key: &str, expected: &str) -> Result<(), String> {
+    if let Some(v) = value.get(key)
+        && !v.is_null()
+        && v.as_str() != Some(expected)
+    {
+        return Err("查询期间账号已变化，服务端身份不一致，已丢弃响应".into());
+    }
+    Ok(())
 }
 
-fn number_u64(value: &Value, keys: &[&str]) -> Option<u64> {
-    keys.iter()
-        .find_map(|key| value.get(key).and_then(Value::as_u64))
-}
+const INVALID_PARAMS: &str = "Codex 协议不兼容，请求参数不受支持";
 
-fn redact_email(email: &str) -> String {
-    let Some((local, domain)) = email.split_once('@') else {
-        return "***".to_string();
-    };
-    let first = local.chars().next().unwrap_or('*');
-    format!("{first}***@{domain}")
+fn safe_rpc_error(code: Option<i64>, text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    if code == Some(401)
+        || [
+            "unauthorized",
+            "401",
+            "invalid_grant",
+            "refresh_token_reused",
+            "refresh_token_expired",
+            "refresh_token_invalidated",
+            "token expired",
+            "not logged in",
+            "authentication required",
+            "authentication failed",
+        ]
+        .iter()
+        .any(|s| lower.contains(s))
+    {
+        "登录失效，请重新授权".into()
+    } else if code == Some(-32602) {
+        INVALID_PARAMS.into()
+    } else if code == Some(-32601) {
+        "Codex 协议不兼容，请检查 CLI 版本".into()
+    } else if [
+        "timeout",
+        "timed out",
+        "network",
+        "connection",
+        "dns",
+        "error sending request",
+        "failed to connect",
+    ]
+    .iter()
+    .any(|s| lower.contains(s))
+    {
+        "App Server 网络连接失败，请稍后重试".into()
+    } else {
+        format!("App Server 请求失败（代码 {}）", code.unwrap_or_default())
+    }
 }
 
 trait CommandWindowsExt {
@@ -316,6 +384,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn checks_reported_user_workspace_and_sanitizes_failures() {
+        let id = crate::identity::parse(&crate::identity::fixture("user", "org", "s")).unwrap();
+        assert!(check_account(&json!({"account":null}), &id).is_err());
+        assert!(
+            check_account(
+                &json!({"account":{"type":"chatgpt"},"userId":"another"}),
+                &id
+            )
+            .is_err()
+        );
+        assert!(check_account(&json!({"account":{"type":"chatgpt"}}), &id).is_ok());
+        assert!(check_id(&json!({"accountId":"other"}), "accountId", &id.workspace).is_err());
+        assert!(!safe_rpc_error(None, "opaque-secret").contains("opaque-secret"));
+        assert!(verify_report(&json!({"account_id":"another"}), &id).is_err());
+        assert!(
+            check_account(
+                &json!({"account":{"type":"chatgpt","userId":"another"}}),
+                &id
+            )
+            .is_err()
+        );
+        assert!(verify_report(&json!({"accountId":"org","userId":"user"}), &id).is_ok());
+        assert_eq!(safe_rpc_error(Some(-32602), "details"), INVALID_PARAMS);
+    }
+
+    #[test]
+    #[ignore = "official initialize only in a disposable, empty Home"]
+    fn isolated_runtime_handshake() {
+        tauri::async_runtime::block_on(async {
+            let runtime = crate::runtime::discover_runtime().unwrap();
+            diagnose(&runtime.codex_path).await.unwrap();
+        });
+    }
+
+    #[test]
     fn rejects_usage_when_login_changes_or_disappears_during_query() {
         assert!(verify_query_identity("account-a", Some("account-a")).is_ok());
         assert!(verify_query_identity("account-a", Some("account-b")).is_err());
@@ -334,10 +437,10 @@ mod tests {
                     .as_nanos()
             ));
             std::fs::create_dir_all(&home).unwrap();
-            let a = br#"{"tokens":{"access_token":"fixture-a","account_id":"account-a"}}"#;
+            let a = br#"{"tokens":{"id_token":"test.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF91c2VyX2lkIjoidXNlciJ9fQ.test","access_token":"fixture-a","account_id":"account-a"}}"#;
             let a_refreshed =
-                br#"{"tokens":{"access_token":"fixture-renewed","account_id":"account-a"}}"#;
-            let b = br#"{"tokens":{"access_token":"fixture-b","account_id":"account-b"}}"#;
+                br#"{"tokens":{"id_token":"test.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF91c2VyX2lkIjoidXNlciJ9fQ.test","access_token":"fixture-renewed","account_id":"account-a"}}"#;
+            let b = br#"{"tokens":{"id_token":"test.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF91c2VyX2lkIjoidXNlciJ9fQ.test","access_token":"fixture-b","account_id":"account-b"}}"#;
             std::fs::write(home.join("auth.json"), a).unwrap();
             let expected = crate::vault::current_account_id(home.to_str().unwrap()).unwrap();
             let snapshot = query_for_home(home.to_str().unwrap(), async {

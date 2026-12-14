@@ -179,6 +179,9 @@ fn recover_transaction(data_dir: &Path, home: &str, report: &mut Report) -> Resu
         return Err("恢复记录版本或 Codex Home 不匹配，请恢复原 CODEX_HOME 设置后重试".into());
     }
     checked_path(&Path::new(home).join("auth.json"))?;
+    crate::compatibility::writable(home)?;
+    let _guard = crate::compatibility::commit_lock(home)?;
+    crate::compatibility::writable(home)?;
     let current = vault::read_optional_auth(home)?;
     let current_id = current
         .as_deref()
@@ -191,7 +194,6 @@ fn recover_transaction(data_dir: &Path, home: &str, report: &mut Report) -> Resu
     } else if current
         .as_deref()
         .is_some_and(|auth| format!("{:x}", Sha256::digest(auth)) == journal.target_hash)
-        || current_id.as_deref() == Some(&journal.target_id)
     {
         vault::import_current(data_dir, home, None, None)?;
         report
@@ -227,6 +229,33 @@ fn recover_transaction(data_dir: &Path, home: &str, report: &mut Report) -> Resu
     finish(data_dir)
 }
 
+// Only known Codex tempfile names inside this app's verified, idle sandbox directories.
+// Never enumerate or remove .auth-* in the user's main Home.
+pub fn cleanup_codex_temps(home: &Path) -> Result<usize, String> {
+    ensure_idle(home)?;
+    let mut count = 0;
+    for entry in fs::read_dir(home).map_err(|_| "无法检查隔离目录")? {
+        let entry = entry.map_err(|_| "无法检查临时认证文件")?;
+        let name = entry.file_name();
+        let Some(suffix) = name.to_str().and_then(|s| s.strip_prefix(".auth-")) else {
+            continue;
+        };
+        if suffix.len() != 6 || !suffix.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            continue;
+        }
+        checked_path(&entry.path())?;
+        if entry
+            .file_type()
+            .map_err(|_| "无法确认临时认证文件类型")?
+            .is_file()
+        {
+            remove_file(&entry.path())?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
 fn cleanup_home(home: &Path, data_dir: &Path, runtime: bool) -> Result<usize, String> {
     checked_path(home)?;
     if child_is_running(home)? {
@@ -239,7 +268,7 @@ fn cleanup_home(home: &Path, data_dir: &Path, runtime: bool) -> Result<usize, St
     ] {
         checked_path(&home.join(name))?;
     }
-    let mut count = 0;
+    let mut count = cleanup_codex_temps(home)?;
     if home.join("auth.json").exists() {
         if runtime {
             let id = home
@@ -282,6 +311,11 @@ pub fn run(data_dir: &Path, home: Result<String, String>) -> Report {
             needs_attention: true,
             restart_suggested: false,
         };
+    }
+    match vault::migrate(data_dir) {
+        Ok(Some(message)) => report.messages.push(message),
+        Ok(None) => {}
+        Err(error) => errors.push(error),
     }
     let mut cleaned = 0;
     for (name, runtime) in [("login", false), ("runtime", true)] {
@@ -343,10 +377,10 @@ mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    const OLD: &[u8] = br#"{"tokens":{"access_token":"fixture-old","account_id":"fixture-a"}}"#;
-    const TARGET: &[u8] = br#"{"tokens":{"access_token":"fixture-new","account_id":"fixture-b"}}"#;
+    const OLD: &[u8] = br#"{"tokens":{"id_token":"test.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF91c2VyX2lkIjoidXNlciJ9fQ.test","access_token":"fixture-old","account_id":"fixture-a"}}"#;
+    const TARGET: &[u8] = br#"{"tokens":{"id_token":"test.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF91c2VyX2lkIjoidXNlciJ9fQ.test","access_token":"fixture-new","account_id":"fixture-b"}}"#;
     const OTHER: &[u8] =
-        br#"{"tokens":{"access_token":"fixture-external","account_id":"fixture-c"}}"#;
+        br#"{"tokens":{"id_token":"test.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF91c2VyX2lkIjoidXNlciJ9fQ.test","access_token":"fixture-external","account_id":"fixture-c"}}"#;
     struct Fixture {
         root: std::path::PathBuf,
         home: String,
@@ -460,7 +494,7 @@ mod tests {
         let saved = vault::import_current(&fixture.root, &fixture.home, None, None).unwrap();
         let isolated = vault::prepare_isolated_home(&fixture.root, &saved.id).unwrap();
         let refreshed =
-            br#"{"tokens":{"access_token":"fixture-renewed","account_id":"fixture-a"}}"#;
+            br#"{"tokens":{"id_token":"test.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF91c2VyX2lkIjoidXNlciJ9fQ.test","access_token":"fixture-renewed","account_id":"fixture-a"}}"#;
         fs::write(isolated.join("auth.json"), refreshed).unwrap();
         fs::write(isolated.join(".auth.json.tmp"), OLD).unwrap();
         let login = fixture.root.join("login").join("fixture");
@@ -587,5 +621,51 @@ mod tests {
             assert!(!home.join("hub-child.json").exists());
             assert_eq!(fixture.active(), OLD);
         });
+    }
+
+    #[test]
+    fn unknown_login_or_changed_storage_prevents_journal_restore() {
+        for file in ["auth.json", "config.toml"] {
+            let f = Fixture::new();
+            f.journal();
+            let dir = Path::new(&f.home);
+            if file == "config.toml" {
+                fs::write(dir.join(file), "cli_auth_credentials_store='keyring'").unwrap();
+                fs::write(dir.join("auth.json"), "broken").unwrap();
+            } else {
+                fs::write(
+                    dir.join(file),
+                    br#"{"auth_mode":"apiKey","OPENAI_API_KEY":"fixture"}"#,
+                )
+                .unwrap();
+            }
+            let before = f.active();
+            assert!(f.report().needs_attention);
+            assert_eq!(f.active(), before);
+            assert!(f.root.join(JOURNAL).exists());
+        }
+    }
+
+    #[test]
+    fn cleans_only_matching_temporary_files_in_owned_homes() {
+        let f = Fixture::new();
+        let login = f.root.join("login").join("test");
+        fs::create_dir_all(&login).unwrap();
+        for name in [
+            ".auth-Ab12cD",
+            ".auth-notes.txt",
+            ".auth-a",
+            "auth.json.lock",
+        ] {
+            fs::write(login.join(name), "fixture").unwrap();
+        }
+        let external = Path::new(&f.home).join(".auth-Ab12cD");
+        fs::write(&external, "unrelated").unwrap();
+        assert!(!f.report().needs_attention);
+        assert!(external.exists());
+        assert!(!login.join(".auth-Ab12cD").exists());
+        for name in [".auth-notes.txt", ".auth-a", "auth.json.lock"] {
+            assert!(login.join(name).exists());
+        }
     }
 }

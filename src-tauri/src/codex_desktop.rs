@@ -7,50 +7,102 @@ pub struct RestartOutcome {
     pub processes_closed: usize,
 }
 
-#[cfg(windows)]
-pub fn restart() -> Result<RestartOutcome, String> {
-    use std::process::Command;
-    use std::thread;
-    use std::time::Duration;
+#[derive(Debug)]
+pub struct Closed {
+    app_id: String,
+    count: usize,
+}
 
+impl Closed {
+    pub fn was_running(&self) -> bool {
+        self.count > 0
+    }
+    pub fn count(&self) -> usize {
+        self.count
+    }
+}
+
+pub fn restart(force: bool) -> Result<RestartOutcome, String> {
+    launch(close(force)?)
+}
+
+#[cfg(windows)]
+pub fn close(force: bool) -> Result<Closed, String> {
     let initial = discover_processes()?;
     let app_id = initial
         .first()
-        .map(|process| process.app_id.clone())
-        .unwrap_or_else(|| "OpenAI.Codex_2p2nqsd0c76g0!App".to_string());
-
+        .map(|p| p.app_id.clone())
+        .unwrap_or_else(|| format!("{}!App", crate::runtime::PACKAGE_FAMILY));
     if !initial.is_empty() {
         request_graceful_close(&initial);
-        thread::sleep(Duration::from_millis(1800));
+        if !wait_for_exit(40)? {
+            if !force {
+                return Err(
+                    "退出超时：Codex 仍在运行。请保存任务并正常退出，或确认强制关闭。".into(),
+                );
+            }
+            let remaining = discover_processes()?;
+            for process in remaining {
+                if !initial.iter().any(|p| p.identity == process.identity) {
+                    return Err("Codex 进程已变化，已停止强制关闭，请重新确认".into());
+                }
+                crate::child_process::stop_confirmed_desktop(&process.identity)?;
+            }
+            if !wait_for_exit(15)? {
+                return Err("Codex 仍在运行，已取消切换".into());
+            }
+        }
     }
+    ensure_stopped()?;
+    Ok(Closed {
+        app_id,
+        count: initial.len(),
+    })
+}
 
-    let remaining = discover_processes()?;
-    for process in &remaining {
-        terminate_process(process.pid)?;
+#[cfg(windows)]
+fn wait_for_exit(attempts: u32) -> Result<bool, String> {
+    for _ in 0..attempts {
+        if discover_processes()?.is_empty() {
+            return Ok(true);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
     }
-    if !remaining.is_empty() {
-        thread::sleep(Duration::from_millis(900));
-    }
-    if !discover_processes()?.is_empty() {
-        return Err("Codex 仍有进程未退出，请关闭窗口后重试启动".into());
-    }
+    Ok(false)
+}
 
-    let mut command = Command::new("explorer.exe");
-    command.arg(format!("shell:AppsFolder\\{app_id}"));
-    command.creation_flags_no_window();
+#[cfg(windows)]
+pub fn ensure_stopped() -> Result<(), String> {
+    if discover_processes()?.is_empty() {
+        Ok(())
+    } else {
+        Err("检测到新的 Codex 进程，已取消写入，请重试".into())
+    }
+}
+
+#[cfg(windows)]
+pub fn launch(closed: Closed) -> Result<RestartOutcome, String> {
+    let explorer =
+        std::path::PathBuf::from(std::env::var_os("SystemRoot").ok_or("无法定位 Windows 目录")?)
+            .join("explorer.exe");
+    let mut command = std::process::Command::new(explorer);
+    command
+        .arg(format!("shell:AppsFolder\\{}", closed.app_id))
+        .creation_flags_no_window();
     command
         .spawn()
         .map_err(|error| format!("无法重新启动 Codex：{error}"))?;
-
     wait_for_start(
-        || discover_processes().map(|processes| !processes.is_empty()),
-        || thread::sleep(Duration::from_millis(500)),
-        20,
+        || {
+            discover_processes()
+                .map(|processes| processes.iter().any(|p| p.app_id == closed.app_id))
+        },
+        || std::thread::sleep(std::time::Duration::from_millis(500)),
+        30,
     )?;
-
     Ok(RestartOutcome {
-        was_running: !initial.is_empty(),
-        processes_closed: initial.len(),
+        was_running: closed.count > 0,
+        processes_closed: closed.count,
     })
 }
 
@@ -68,15 +120,11 @@ fn wait_for_start(
     Err("启动请求已发送，但未检测到 Codex 进程，请重试启动或从开始菜单打开".into())
 }
 
-#[cfg(not(windows))]
-pub fn restart() -> Result<RestartOutcome, String> {
-    Err("Codex 桌面端自动重启当前只支持 Windows".to_string())
-}
-
 #[cfg(windows)]
 #[derive(Debug)]
 struct CodexProcess {
     pid: u32,
+    identity: crate::child_process::Identity,
     app_id: String,
 }
 
@@ -107,13 +155,20 @@ fn discover_processes() -> Result<Vec<CodexProcess>, String> {
             .position(|character| *character == 0)
             .unwrap_or(entry.szExeFile.len());
         let executable = String::from_utf16_lossy(&entry.szExeFile[..end]);
-        if executable.eq_ignore_ascii_case("ChatGPT.exe")
+        if (executable.eq_ignore_ascii_case("ChatGPT.exe")
+            || executable.eq_ignore_ascii_case("Codex.exe"))
             && let Some(app_id) = application_user_model_id(entry.th32ProcessID)
-            && app_id.starts_with("OpenAI.Codex_")
-            && app_id.ends_with("!App")
+            && app_id == format!("{}!App", crate::runtime::PACKAGE_FAMILY)
+            && let Ok(identity) = crate::child_process::capture(entry.th32ProcessID)
+            && std::path::Path::new(&identity.image)
+                .parent()
+                .and_then(|d| d.file_name())
+                .is_some_and(|d| d.eq_ignore_ascii_case("app"))
+            && application_user_model_id(entry.th32ProcessID).as_ref() == Some(&app_id)
         {
             result.push(CodexProcess {
                 pid: entry.th32ProcessID,
+                identity,
                 app_id,
             });
         }
@@ -177,24 +232,6 @@ fn request_graceful_close(processes: &[CodexProcess]) {
         .map(|process| process.pid)
         .collect::<Vec<_>>();
     unsafe { EnumWindows(Some(close_window), &pids as *const Vec<u32> as LPARAM) };
-}
-
-#[cfg(windows)]
-fn terminate_process(pid: u32) -> Result<(), String> {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
-
-    let process = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
-    if process.is_null() {
-        return Ok(());
-    }
-    let terminated = unsafe { TerminateProcess(process, 0) };
-    unsafe { CloseHandle(process) };
-    if terminated == 0 {
-        Err(format!("无法结束 Codex 进程 {pid}"))
-    } else {
-        Ok(())
-    }
 }
 
 #[cfg(windows)]

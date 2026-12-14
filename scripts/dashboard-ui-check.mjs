@@ -13,7 +13,7 @@ const scenario = new URLSearchParams(location.search).get('scenario');
 const originalNow = Date.now;
 let offset = 0;
 Date.now = () => originalNow() + offset;
-export const state = { active: scenario === 'recovery' ? null : a, failure: scenario === 'auth-error' ? 'authentication_required' : scenario === 'stale' ? 'network' : scenario === 'recovery' ? 'local_io' : null, listeners: new Map(), mismatch: false, currentQueries: 0, savedQueries: 0, listCalls: 0, pendingLogin: null, renewed: false, switchCalls: 0, restartCalls: 0, recoveryCalls: 0 };
+export const state = { notifications: [], currentBackground:false, savedBackground:false, level:70, allowed:true, active: scenario === 'recovery' ? null : a, failure: scenario === 'auth-error' ? 'authentication_required' : scenario === 'stale' ? 'network' : scenario === 'recovery' ? 'local_io' : null, listeners: new Map(), mismatch: false, currentQueries: 0, savedQueries: 0, listCalls: 0, pendingLogin: null, renewed: false, switchCalls: 0, restartCalls: 0, recoveryCalls: 0 };
 export function progress(requestId, phase) {
   for (const callback of state.listeners.get('login-progress') || []) callback({ payload: { requestId, phase } });
 }
@@ -49,11 +49,11 @@ export async function invoke(command, args = {}) {
     case 'list_saved_accounts':
       state.listCalls++;
       if (state.pendingLogin) await state.pendingLogin;
-      return { accounts: accounts.map(a => ({ ...a, isActive: a.id === state.active })), currentAccountId: state.active };
-    case 'discover_runtime': return { codexPath: 'fixture', codexHome: 'fixture', codexVersion: 'fixture' };
+      return { accounts: accounts.map(a => ({ ...a, identityPending: scenario === "pending" && a.id !== state.active, isActive: a.id === state.active })), currentAccountId: state.active, access: { mode: scenario === 'readonly' ? 'keyring' : 'file', reason: scenario === 'readonly' ? '只读模式' : null } };
+    case 'discover_runtime': return { codexPath: 'fixture', codexHome: 'fixture', codexVersion: 'fixture', source: '桌面安装包', canLogin: true };
     case 'load_usage_cache': return new URLSearchParams(location.search).get('scenario') === 'stale' ? { [accounts[0].id]: snapshot(accounts[0].id, true) } : {};
     case 'query_current_usage':
-      state.currentQueries++;
+      state.currentQueries++; state.currentBackground=args.background;
       if (new URLSearchParams(location.search).get('scenario') === 'concurrent-reauth' && state.currentQueries === 1) {
         const old = snapshot(state.active);
         await new Promise(resolve => { state.releaseQuery = resolve; });
@@ -61,9 +61,20 @@ export async function invoke(command, args = {}) {
       }
       await new Promise(resolve => setTimeout(resolve, 30));
       if (state.failure) throw { code: state.failure, message: state.failure === 'authentication_required' ? '登录失效，请重新授权' : state.failure === 'local_io' ? '当前认证文件损坏，可切换到已保存账号恢复' : '网络连接失败', reauthRequired: state.failure === 'authentication_required' };
+      if (scenario==='groups') {
+        const snap=snapshot(state.active);
+        snap.account.workspaceName='研发空间';
+        snap.userVerified=true; snap.workspaceVerified=true; snap.ordinaryUsageAllowed=state.allowed;
+        snap.primary.remainingPercent=state.level;
+        snap.groups=[
+          {id:'codex',primary:snap.primary,secondary:null},
+          {id:'special',name:'模型专属',model:'example-model',secondary:{...snap.primary,remainingPercent:0,windowDurationMins:10080},reason:'rate_limit_reached'},
+        ];
+        return snap;
+      }
       return snapshot(state.active);
     case 'query_saved_usage':
-      state.savedQueries++;
+      state.savedQueries++; state.savedBackground=args.background;
       await new Promise(resolve => setTimeout(resolve, 50));
       return snapshot(state.mismatch ? accounts[0].id : args.accountId);
     case 'reauthorize_account':
@@ -78,9 +89,14 @@ export async function invoke(command, args = {}) {
       state.failure = null;
       return { account: accounts.find(a => a.id === args.accountId), currentAuthUpdated: args.accountId === state.active };
     case 'switch_saved_account':
-      state.switchCalls++; state.active = args.accountId; state.failure = null;
+      state.switchCalls++;
+      if (scenario === 'close-timeout' && !args.force) throw '退出超时：请确认';
+      state.force = args.force; state.offline = args.offline;
+      state.active = args.accountId; state.failure = null;
       return { account: accounts.find(a => a.id === args.accountId), restartRequested: args.restartCodex, restartSucceeded: false, codexWasRunning: false, processesClosed: 0, restartWarning: scenario === 'restart-failure' ? '未检测到 Codex 启动' : null };
-    case 'update_tray_current_account': return;
+    case 'update_tray_current_account': state.tray=args; return;
+    case 'notify_quota': state.notifications.push(args.kind); return;
+    case 'diagnose_environment': return {version:'0.9.0',cli:'fixture',source:'桌面安装包',login:true,handshake:true,desktop:true,mode:'file',reason:null,pending:0,concurrency:3};
     default: throw new Error('Unexpected test command: ' + command);
   }
 }
@@ -170,6 +186,8 @@ try {
   await settled();
   check(await row("测试账号 A").locator(".quota-heading strong").first().innerText() === "70%", "后台时钟触发时重新识别外部换号");
 
+  check(await page.evaluate(()=>window.__hubTest.state.currentBackground && window.__hubTest.state.savedBackground),'后台刷新使用轻量查询模式');
+
   await page.goto(`${base}/?scenario=auth-error`);
   await settled();
   check((await row("测试账号 A").locator(".account-error").innerText()).includes("登录失效"), "首次查询失败在当前卡片显示错误");
@@ -248,6 +266,7 @@ try {
   await page.getByRole('dialog').getByRole('button', { name: '切换并重启', exact: true }).click();
   await page.waitForFunction(() => document.querySelector('.restart-status')?.textContent.includes('重启未完成'));
   await settled();
+  check(await page.evaluate(()=>window.__hubTest.state.savedQueries===1 && window.__hubTest.state.currentQueries===2),'切换完成只刷新目标账号');
   check(await page.locator('.account-row.active h3').innerText() === '测试账号 B', '重启失败仍保留切换成功结果');
   await page.waitForTimeout(5200);
   check((await page.locator('.restart-status').innerText()).includes('重启未完成'), '重启失败及重试入口持续保留');
@@ -258,6 +277,56 @@ try {
   check(await page.evaluate(() => window.__hubTest.state.switchCalls === 1 && window.__hubTest.state.restartCalls === 1), '重试重启不重复切换账号');
   await page.waitForFunction(() => !document.querySelector('.restart-status'));
   check(true, '重启成功提示自动消失');
+  await page.goto(`${base}/?scenario=readonly`);
+  await page.getByRole('alert').filter({ hasText: 'keyring' }).waitFor();
+  check(await page.getByRole('button',{name:'添加账号'}).isDisabled(), '其他认证存储下禁止写入');
+  check(await page.evaluate(()=>window.__hubTest.state.currentQueries + window.__hubTest.state.savedQueries === 0),'只读模式不触发凭据查询');
+  await page.goto(`${base}/?scenario=pending`);
+  await settled();
+  check((await row('测试账号 B').innerText()).includes('身份待核验') && await row('测试账号 B').getByRole('button',{name:'切换并重启'}).count()===0,'旧账号身份不明时禁止切换');
+
+  await page.goto(`${base}/?scenario=close-timeout`);
+  await settled();
+  await row('测试账号 B').getByRole('button',{name:'切换并重启'}).click();
+  await page.getByRole('dialog').getByRole('checkbox').check();
+  await page.getByRole('dialog').getByRole('button',{name:'切换并重启'}).click();
+  await page.getByRole('button',{name:'强制关闭并切换'}).waitFor();
+  check(await page.evaluate(()=>window.__hubTest.state.active===window.__hubTest.a && window.__hubTest.state.switchCalls===1),'正常退出超时不会自动强制关闭');
+  await page.getByRole('button',{name:'强制关闭并切换'}).click();
+  await page.waitForFunction(()=>window.__hubTest.state.active===window.__hubTest.b);
+  check(await page.evaluate(()=>window.__hubTest.state.force && window.__hubTest.state.offline),'二次明确确认后才发送强制关闭，保留离线选择');
+  await page.goto(`${base}/?scenario=groups`);
+  await settled();
+  const current=row('测试账号 A');
+  check((await current.innerText()).includes('研发空间'),'显示工作区名称');
+  check(await current.locator('.quota-group').first().locator('.quota-block').count()===1,'单窗口不会展示虚构的第二组');
+  await current.locator('summary').click();
+  const detail=await current.locator('details').innerText();
+  check(['example-model','模型专属','0%','已达到使用上限','1 周额度'].every(x=>detail.includes(x)),'附加模型额度、周窗口及受限原因');
+  await page.waitForFunction(()=>window.__hubTest.state.tray?.quota.includes('70%'));
+  check(await page.evaluate(()=>!window.__hubTest.state.tray.quota.includes('缓存')),'托盘同步实时剩余额度');
+  await page.getByRole('button',{name:'运行诊断'}).click();
+  await page.getByText('隔离握手通过').waitFor();
+  check((await page.getByRole('dialog').innerText()).includes('工作区已核对'),'诊断显示握手和服务端身份核验');
+  await page.keyboard.press('Escape');
+  await page.getByRole('dialog').waitFor({state:'hidden'});
+  const toggle=page.locator('.alert-toggle input');
+  check(!await toggle.isChecked(),'通知默认关闭');
+  await toggle.check();
+  const sync=async(level,allowed)=>{
+    await page.evaluate(([n,v])=>{window.__hubTest.state.level=n;window.__hubTest.state.allowed=v;},[level,allowed]);
+    await page.getByRole('button',{name:/刷新全部/}).click();
+    await settled();
+  };
+  await sync(10,true); await sync(8,true);
+  await sync(0,false); await sync(90,false);
+  check(await page.evaluate(()=>window.__hubTest.state.notifications.join(',')==='low,blocked'),'低额度只提醒一次，比例上升不误报恢复');
+  await sync(90,true);
+  await page.waitForFunction(()=>window.__hubTest.state.notifications.includes('recovered'));
+  check(await page.evaluate(()=>window.__hubTest.state.notifications.length===3),'仅服务端明确恢复时发送恢复通知');
+  await page.setViewportSize({width:760,height:600});
+  check(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),'最小窗口宽度下无横向溢出');
+  await toggle.uncheck();
   assert.deepEqual(errors, [], "浏览器没有未捕获异常");
 } finally {
   await browser?.close();

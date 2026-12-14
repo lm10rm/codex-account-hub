@@ -1,0 +1,10 @@
+{
+  "accountId": "synthetic-workspace",
+  "ordinaryUsageAllowed": true,
+  "rateLimits": {"limitId":"codex","primary":{"usedPercent":34,"windowDurationMins":300}},
+  "rateLimitsByLimitId": {
+    "codex":{"limitId":"codex","primary":{"usedPercent":34,"windowDurationMins":300}},
+    "model-test":{"limitId":"model-test","limitName":"Model quota","normalModelSlug":"model-example","secondary":{"usedPercent":89,"windowDurationMins":10080}}
+  },
+  "rateLimitResetCredits":{"availableCount":1}
+}

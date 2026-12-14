@@ -1,9 +1,19 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFile } from "node:fs/promises";
 import {
   sanitizeAccountResult,
   sanitizeRateLimitsResult,
 } from "../src/core/app-server-client.mjs";
+
+test("shared multi-group sample preserves model windows and omits account identity", async () => {
+  const value = JSON.parse(await readFile(new URL("./fixtures/usage-multi.json",import.meta.url),"utf8"));
+  const safe = sanitizeRateLimitsResult(value);
+  assert.equal(Object.keys(safe.rateLimitsByLimitId).length,2);
+  assert.equal(safe.rateLimitsByLimitId["model-test"].secondary.remainingPercent,11);
+  assert.equal(safe.rateLimitResetCredits.availableCount,1);
+  assert.ok(!JSON.stringify(safe).includes(value.accountId));
+});
 
 test("sanitizeAccountResult redacts email and keeps safe account metadata", () => {
   assert.deepEqual(

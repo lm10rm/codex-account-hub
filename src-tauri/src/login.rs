@@ -42,11 +42,12 @@ impl LoginState {
 
     pub fn cancel(&self, request_id: &str) -> Result<bool, String> {
         let mut active = self.0.lock().map_err(|_| "登录状态不可用")?;
-        if let Some(progress) = active.as_mut() {
-            if progress.request_id == request_id && progress.phase != "saving" {
-                progress.phase = "cancelling";
-                return Ok(true);
-            }
+        if let Some(progress) = active.as_mut()
+            && progress.request_id == request_id
+            && progress.phase != "saving"
+        {
+            progress.phase = "cancelling";
+            return Ok(true);
         }
         Ok(false)
     }
@@ -118,13 +119,12 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        if let Ok(mut active) = self.state.0.lock() {
-            if active
+        if let Ok(mut active) = self.state.0.lock()
+            && active
                 .as_ref()
                 .is_some_and(|progress| progress.request_id == self.request_id)
-            {
-                *active = None;
-            }
+        {
+            *active = None;
         }
     }
 }

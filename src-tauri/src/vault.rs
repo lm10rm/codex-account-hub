@@ -1,17 +1,21 @@
 use crate::app_server::AccountInfo;
+use crate::{compatibility, identity, recovery};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const INDEX_VERSION: u32 = 1;
+const INDEX_VERSION: u32 = 2;
 const MAX_SWITCH_BACKUPS: usize = 5;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SavedAccount {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vault_key: Option<String>,
+    #[serde(default)]
+    pub identity_pending: bool,
     pub label: String,
     pub email: Option<String>,
     pub plan_type: Option<String>,
@@ -36,23 +40,104 @@ impl Default for AccountIndex {
     }
 }
 
+impl SavedAccount {
+    fn storage_id(&self) -> &str {
+        self.vault_key.as_deref().unwrap_or(&self.id)
+    }
+
+    fn runtime_home(&self, dir: &Path) -> PathBuf {
+        dir.join("runtime").join(self.storage_id())
+    }
+}
+
+fn encrypted_path(data_dir: &Path, storage_id: &str) -> Result<PathBuf, String> {
+    validate_account_id(storage_id)?;
+    let path = data_dir.join("vault").join(format!("{storage_id}.dpapi"));
+    crate::recovery::checked_path(&path)?;
+    Ok(path)
+}
+
+// Only the index changes. V1 ciphertext files keep their names, so a failed migration
+// has no half-renamed files to recover. Ambiguous entries remain visible and locked.
+pub fn migrate(data_dir: &Path) -> Result<Option<String>, String> {
+    let mut index = read_any_index(data_dir)?;
+    let retry = index.version == INDEX_VERSION;
+    if retry && !index.accounts.iter().any(|a| a.identity_pending) {
+        return Ok(None);
+    }
+    let keys: Vec<_> = index
+        .accounts
+        .iter()
+        .map(|row| {
+            if retry && (!row.identity_pending || row.vault_key.is_some()) {
+                return None;
+            }
+            let bytes = fs::read(encrypted_path(data_dir, &row.id).ok()?).ok()?;
+            let auth = unprotect(&bytes).ok()?;
+            if identity::legacy_key(&auth).as_deref() != Some(&row.id) {
+                return None;
+            }
+            auth_identity(&auth).ok()
+        })
+        .collect();
+    let mut locked = 0;
+    let mut changed = false;
+    let old_ids: Vec<_> = index.accounts.iter().map(|a| a.id.clone()).collect();
+    for (row, key) in index.accounts.iter_mut().zip(keys.iter()) {
+        if retry && !row.identity_pending {
+            continue;
+        }
+        row.is_active = false;
+        if let Some(new_id) = key
+            && keys.iter().filter(|k| *k == key).count() == 1
+            && !old_ids.contains(new_id)
+        {
+            row.vault_key = Some(std::mem::replace(&mut row.id, new_id.clone()));
+            row.identity_pending = false;
+            changed = true;
+        } else {
+            row.identity_pending = true;
+            locked += 1;
+        }
+    }
+    if retry && !changed {
+        return Ok(None);
+    }
+    index.version = INDEX_VERSION;
+    write_index(data_dir, &index)?;
+    Ok(Some(format!(
+        "旧账号索引已升级，保留原加密文件。{} 个账号可用，{} 个需核验。",
+        index.accounts.len() - locked,
+        locked
+    )))
+}
+
+pub fn find_account(data_dir: &Path, id: &str) -> Result<SavedAccount, String> {
+    validate_account_id(id)?;
+    let row = list_accounts(data_dir)?
+        .into_iter()
+        .find(|a| a.id == id)
+        .ok_or("找不到这个保险库账号")?;
+    if row.identity_pending {
+        return Err("旧账号身份待核验，请在官方页面重新添加，原密文保留".into());
+    }
+    Ok(row)
+}
+
 pub fn list_accounts(data_dir: &Path) -> Result<Vec<SavedAccount>, String> {
     Ok(read_index(data_dir)?.accounts)
 }
 
+pub fn current_identity(codex_home: &str) -> Result<identity::Identity, String> {
+    let bytes = read_optional_auth(codex_home)?.ok_or("当前认证文件不存在")?;
+    identity::parse(&bytes)
+}
 pub fn current_account_id(codex_home: &str) -> Result<String, String> {
-    let auth_path = Path::new(codex_home).join("auth.json");
-    let auth = fs::read(&auth_path)
-        .map_err(|error| format!("无法读取当前认证文件 {}：{error}", auth_path.display()))?;
-    validate_auth(&auth)?;
-    auth_identity(&auth)
+    Ok(current_identity(codex_home)?.key)
 }
 
 pub fn isolated_account_id(home: &Path) -> Result<String, String> {
-    let auth = fs::read(home.join("auth.json"))
-        .map_err(|error| format!("无法读取隔离认证文件：{error}"))?;
-    validate_auth(&auth)?;
-    auth_identity(&auth)
+    current_account_id(home.to_str().ok_or("认证目录不是有效路径")?)
 }
 
 pub fn rename_account(
@@ -75,6 +160,9 @@ pub fn rename_account(
         .iter_mut()
         .find(|account| account.id == account_id)
         .ok_or_else(|| "找不到这个保险库账号".to_string())?;
+    if account.identity_pending {
+        return Err("待核验账号暂不能修改".into());
+    }
     account.label = label.to_string();
     let updated = account.clone();
     write_index(data_dir, &index)?;
@@ -97,17 +185,21 @@ pub fn delete_account(
         .iter()
         .position(|account| account.id == account_id)
         .ok_or_else(|| "找不到这个保险库账号".to_string())?;
-    let runtime_path = data_dir.join("runtime").join(account_id);
+    let row = &index.accounts[position];
+    if row.identity_pending {
+        return Err("待核验账号暂不能删除，原密文已保留".into());
+    }
+    let storage = row.storage_id();
+    let runtime_path = row.runtime_home(data_dir);
+    recovery::checked_path(&runtime_path)?;
     if runtime_path.exists() {
         crate::recovery::ensure_idle(&runtime_path)?;
         remove_plain_auth(&runtime_path)?;
         fs::remove_dir_all(&runtime_path)
             .map_err(|error| format!("无法清理账号运行目录：{error}"))?;
     }
-    let vault_path = data_dir.join("vault").join(format!("{account_id}.dpapi"));
-    let staged_path = data_dir
-        .join("vault")
-        .join(format!(".{account_id}.deleting"));
+    let vault_path = encrypted_path(data_dir, storage)?;
+    let staged_path = data_dir.join("vault").join(format!(".{storage}.deleting"));
     if staged_path.exists() {
         fs::remove_file(&staged_path).map_err(|error| format!("无法清理上次删除残留：{error}"))?;
     }
@@ -131,24 +223,72 @@ pub fn delete_account(
 
 pub fn prepare_isolated_home(data_dir: &Path, account_id: &str) -> Result<PathBuf, String> {
     validate_account_id(account_id)?;
-    let home = data_dir.join("runtime").join(account_id);
+    let home = find_account(data_dir, account_id)?.runtime_home(data_dir);
     crate::recovery::ensure_idle(&home)?;
+    compatibility::writable(home.to_str().ok_or("隔离目录无效")?)?;
     finish_isolated_home(data_dir, account_id, &home)?;
     let auth = load_saved_auth(data_dir, account_id)?;
     fs::create_dir_all(&home).map_err(|error| format!("无法创建隔离运行目录：{error}"))?;
-    atomic_write(&home.join("auth.json"), &auth)?;
+    replace_auth_file(&home.join("auth.json"), &auth)?;
     Ok(home)
 }
 
+pub fn ensure_new_login(data_dir: &Path, home: &str, id: &str) -> Result<(), String> {
+    compatibility::writable(home)?;
+    if list_accounts(data_dir)?.iter().any(|row| row.id == id) {
+        return Err("此账号已保存。请在对应账号的菜单中选择“重新授权”，原凭据未被覆盖。".into());
+    }
+    if current_account_id(home).as_deref() == Ok(id) {
+        return Err("这是正在使用的账号，请先导入当前账号，再选择重新授权。".into());
+    }
+    Ok(())
+}
+
+pub fn verify_saved_target(data_dir: &Path, id: &str) -> Result<(), String> {
+    let row = find_account(data_dir, id)?;
+    finish_isolated_home(data_dir, id, &row.runtime_home(data_dir))?;
+    load_saved_auth(data_dir, id).map(|_| ())
+}
+
+pub fn checked_switch(
+    data_dir: &Path,
+    id: &str,
+    home: &str,
+    expected: Option<Vec<u8>>,
+) -> Result<(), String> {
+    let _lock = compatibility::commit_lock(home)?;
+    compatibility::writable(home)?;
+    recovery::ensure_no_pending(data_dir)?;
+    if read_optional_auth(home)? != expected {
+        return Err("切换准备期间登录已变化，已保留外部变更，请刷新后重试".into());
+    }
+    verify_saved_target(data_dir, id)?;
+    save_current_before_switch(data_dir, home, id)?;
+    if read_optional_auth(home)? != expected {
+        return Err("切换期间登录已变化，已保留外部变更，请刷新后重试".into());
+    }
+    activate_account(data_dir, id, home)
+}
+
 pub fn activate_account(data_dir: &Path, account_id: &str, codex_home: &str) -> Result<(), String> {
+    let row = find_account(data_dir, account_id)?;
+    finish_isolated_home(data_dir, account_id, &row.runtime_home(data_dir))?;
     let target_auth = load_saved_auth(data_dir, account_id)?;
     replace_current_auth(data_dir, codex_home, &target_auth, account_id, false)
 }
 
 pub(crate) fn read_optional_auth(codex_home: &str) -> Result<Option<Vec<u8>>, String> {
     let auth_path = Path::new(codex_home).join("auth.json");
-    match fs::read(auth_path) {
-        Ok(auth) => Ok(Some(auth)),
+    recovery::checked_path(&auth_path)?;
+    match fs::File::open(auth_path) {
+        Ok(mut file) => {
+            #[cfg(windows)]
+            crate::auth_file::check_links(&file)?;
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut file, &mut bytes)
+                .map_err(|_| "无法读取当前认证文件")?;
+            Ok(Some(bytes))
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(format!("无法读取当前认证文件：{error}")),
     }
@@ -161,13 +301,12 @@ pub fn save_current_before_switch(
     codex_home: &str,
     target_id: &str,
 ) -> Result<(), String> {
-    if let Some(auth) = read_optional_auth(codex_home)? {
-        if validate_auth(&auth).is_ok()
-            && let Ok(current_id) = auth_identity(&auth)
-            && current_id != target_id
-        {
-            import_current(data_dir, codex_home, None, None)?;
-        }
+    if let Some(auth) = read_optional_auth(codex_home)?
+        && validate_auth(&auth).is_ok()
+        && let Ok(current_id) = auth_identity(&auth)
+        && current_id != target_id
+    {
+        import_current(data_dir, codex_home, None, None)?;
     }
     Ok(())
 }
@@ -178,14 +317,22 @@ pub fn complete_reauthorization(
     login_home: &Path,
     account_id: &str,
     account: Option<AccountInfo>,
+    expected: Option<&[u8]>,
 ) -> Result<(SavedAccount, bool), String> {
-    let auth = fs::read(login_home.join("auth.json"))
-        .map_err(|error| format!("无法读取登录认证文件：{error}"))?;
+    let _lock = compatibility::commit_lock(codex_home)?;
+    compatibility::writable(codex_home)?;
+    recovery::ensure_no_pending(data_dir)?;
+    let auth = read_optional_auth(login_home.to_str().ok_or("隔离登录目录无效")?)?
+        .ok_or("无法读取登录认证文件")?;
     validate_auth(&auth)?;
     if auth_identity(&auth)? != account_id {
         return Err("登录的不是所选账号，已取消覆盖；请用该账号重新登录".into());
     }
-    let is_current = current_account_id(codex_home).ok().as_deref() == Some(account_id);
+    find_account(data_dir, account_id)?;
+    let is_current = compatibility::inspect(codex_home).current.as_deref() == Some(account_id);
+    if is_current && read_optional_auth(codex_home)?.as_deref() != expected {
+        return Err("重新授权期间当前登录已变化，已保留外部登录，请刷新后重试".into());
+    }
     if is_current {
         // Update the active file first: on failure, the vault still matches it.
         // A subsequent switch must never overwrite new authorization with the old file.
@@ -228,7 +375,7 @@ fn replace_current_auth(
         |path| {
             let activated = fs::read(path).map_err(|error| format!("无法验证切换结果：{error}"))?;
             validate_auth(&activated)?;
-            if auth_identity(&activated)? == account_id {
+            if activated == target_auth && auth_identity(&activated)? == account_id {
                 Ok(())
             } else {
                 Err("切换后账号身份不一致".into())
@@ -245,6 +392,7 @@ fn replace_current_auth_verified(
     require_same_account: bool,
     verify: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
+    compatibility::writable(codex_home)?;
     crate::recovery::ensure_no_pending(data_dir)?;
     validate_auth(target_auth)?;
     if auth_identity(target_auth)? != account_id {
@@ -288,6 +436,10 @@ fn replace_current_auth_verified(
         account_id,
         current_auth.clone(),
     )?;
+    if read_optional_auth(codex_home)? != current_auth {
+        recovery::finish(data_dir)?;
+        return Err("提交前登录已变化，已停止写入".into());
+    }
     if let Err(error) = replace_auth_file(&auth_path, target_auth) {
         if read_optional_auth(codex_home).ok() == Some(current_auth.clone()) {
             let _ = crate::recovery::finish(data_dir);
@@ -296,6 +448,10 @@ fn replace_current_auth_verified(
     }
     let verification = verify(&auth_path);
     if let Err(error) = verification {
+        if read_optional_auth(codex_home)?.as_deref() != Some(target_auth) {
+            crate::recovery::finish(data_dir)?;
+            return Err("认证校验期间检测到外部变更，已保留新状态，未强行回滚".into());
+        }
         let recovery = match &current_auth {
             Some(auth) => replace_auth_file(&auth_path, auth),
             None => fs::remove_file(&auth_path).map_err(|error| error.to_string()),
@@ -316,27 +472,29 @@ fn replace_current_auth_verified(
 
 pub fn finish_isolated_home(data_dir: &Path, account_id: &str, home: &Path) -> Result<(), String> {
     validate_account_id(account_id)?;
-    crate::recovery::ensure_idle(home)?;
+    recovery::ensure_idle(home)?;
     let auth_path = home.join("auth.json");
-    if !auth_path.exists() {
+    if !auth_path.try_exists().map_err(|_| "无法检查隔离认证状态")? {
         return Ok(());
     }
-
-    let update_result = (|| {
-        let auth =
-            fs::read(&auth_path).map_err(|error| format!("无法读取隔离认证状态：{error}"))?;
-        validate_auth(&auth)?;
-        if auth_identity(&auth)? != account_id {
-            return Err("隔离凭据与目标账号不一致，已取消回写".to_string());
-        }
-        let encrypted = protect(&auth)?;
+    let row = list_accounts(data_dir)?
+        .into_iter()
+        .find(|a| a.storage_id() == account_id || a.id == account_id)
+        .ok_or("隔离认证不属于已保存的账号，已保留文件")?;
+    if row.identity_pending || row.runtime_home(data_dir) != home {
+        return Err("隔离认证身份待核验，已保留文件".into());
+    }
+    let auth = read_optional_auth(home.to_str().ok_or("隔离目录无效")?)?.ok_or("隔离认证已变化")?;
+    let previous = load_saved_auth(data_dir, &row.id)?;
+    if identity::parse(&previous)? != identity::parse(&auth)? {
+        return Err("隔离凭据与目标账号或登录会话不一致，已取消回写".into());
+    }
+    if previous != auth {
         atomic_write(
-            &data_dir.join("vault").join(format!("{account_id}.dpapi")),
-            &encrypted,
-        )
-    })();
-    // Keep refreshed credentials available for recovery if the encrypted write fails.
-    update_result?;
+            &encrypted_path(data_dir, row.storage_id())?,
+            &protect(&auth)?,
+        )?;
+    }
     fs::remove_file(&auth_path).map_err(|error| format!("无法清理临时认证文件：{error}"))
 }
 
@@ -354,20 +512,8 @@ pub fn import_current(
     account: Option<AccountInfo>,
     label: Option<String>,
 ) -> Result<SavedAccount, String> {
-    let auth_path = Path::new(codex_home).join("auth.json");
-    let auth = fs::read(&auth_path)
-        .map_err(|error| format!("无法读取当前认证文件 {}：{error}", auth_path.display()))?;
-    validate_auth(&auth)?;
-
+    let auth = read_optional_auth(codex_home)?.ok_or("无法读取当前认证文件")?;
     let id = auth_identity(&auth)?;
-    // Settle an older isolated query before committing an explicit login/import.
-    // Otherwise startup cleanup could later overwrite this authorization with its stale copy.
-    finish_isolated_home(data_dir, &id, &data_dir.join("runtime").join(&id))?;
-    let encrypted = protect(&auth)?;
-    let vault_dir = data_dir.join("vault");
-    fs::create_dir_all(&vault_dir).map_err(|error| format!("无法创建账号保险库：{error}"))?;
-    atomic_write(&vault_dir.join(format!("{id}.dpapi")), &encrypted)?;
-
     let mut index = read_index(data_dir)?;
     let existing = index.accounts.iter().find(|value| value.id == id).cloned();
     let email = account
@@ -382,7 +528,7 @@ pub fn import_current(
     let requested_label = label
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
-    let existing_label = existing.map(|value| value.label);
+    let existing_label = existing.as_ref().map(|value| value.label.clone());
     let clean_label = requested_label.or(existing_label).unwrap_or(default_label);
     if clean_label.chars().count() > 80 {
         return Err("账号名称不能超过 80 个字符".to_string());
@@ -390,51 +536,54 @@ pub fn import_current(
 
     let saved = SavedAccount {
         id: id.clone(),
+        vault_key: existing.as_ref().and_then(|row| row.vault_key.clone()),
+        identity_pending: false,
         label: clean_label,
         email,
         plan_type,
         imported_at: now_seconds(),
         is_active: false,
     };
+    if existing.as_ref().is_some_and(|a| a.identity_pending)
+        || index
+            .accounts
+            .iter()
+            .any(|a| a.id != id && a.storage_id() == saved.storage_id())
+    {
+        return Err("账号身份与旧记录冲突，未覆盖任何文件".into());
+    }
+    finish_isolated_home(data_dir, &id, &saved.runtime_home(data_dir))?;
+    let ciphertext = encrypted_path(data_dir, saved.storage_id())?;
+    let previous = match fs::read(&ciphertext) {
+        Ok(_) if existing.is_none() => {
+            return Err("存在未关联的保险库文件，请先保留并核验原数据".into());
+        }
+        Ok(bytes) => Some(bytes),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return Err("无法读取原加密账号".into()),
+    };
     if let Some(existing) = index.accounts.iter_mut().find(|value| value.id == id) {
         *existing = saved.clone();
     } else {
         index.accounts.push(saved.clone());
     }
-    write_index(data_dir, &index)?;
+    atomic_write(&ciphertext, &protect(&auth)?)?;
+    if let Err(error) = write_index(data_dir, &index) {
+        match previous {
+            Some(bytes) => atomic_write(&ciphertext, &bytes)?,
+            None => fs::remove_file(ciphertext).map_err(|_| "无法回退未提交的保险库文件")?,
+        }
+        return Err(error);
+    }
     Ok(saved)
 }
 
 pub(crate) fn validate_auth(bytes: &[u8]) -> Result<(), String> {
-    let value: serde_json::Value =
-        serde_json::from_slice(bytes).map_err(|_| "当前 auth.json 不是有效 JSON".to_string())?;
-    let has_access_token = value
-        .get("tokens")
-        .and_then(|tokens| tokens.get("access_token"))
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|token| !token.is_empty());
-    if !has_access_token {
-        return Err("当前 auth.json 不包含 ChatGPT access token".to_string());
-    }
-    Ok(())
+    identity::parse(bytes).map(|_| ())
 }
 
 pub(crate) fn auth_identity(bytes: &[u8]) -> Result<String, String> {
-    let value: serde_json::Value =
-        serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
-    let stable_value = value
-        .get("tokens")
-        .and_then(|tokens| tokens.get("account_id"))
-        .and_then(serde_json::Value::as_str)
-        .or_else(|| {
-            value
-                .get("tokens")
-                .and_then(|tokens| tokens.get("id_token"))
-                .and_then(serde_json::Value::as_str)
-        })
-        .ok_or_else(|| "无法从认证文件识别账号".to_string())?;
-    let digest = Sha256::digest(stable_value.as_bytes());
-    Ok(format!("{:x}", digest)[..24].to_string())
+    Ok(identity::parse(bytes)?.key)
 }
 
 fn validate_account_id(account_id: &str) -> Result<(), String> {
@@ -447,15 +596,8 @@ fn validate_account_id(account_id: &str) -> Result<(), String> {
 
 fn load_saved_auth(data_dir: &Path, account_id: &str) -> Result<Vec<u8>, String> {
     validate_account_id(account_id)?;
-    let index = read_index(data_dir)?;
-    if !index
-        .accounts
-        .iter()
-        .any(|account| account.id == account_id)
-    {
-        return Err("找不到这个保险库账号".to_string());
-    }
-    let encrypted_path = data_dir.join("vault").join(format!("{account_id}.dpapi"));
+    let row = find_account(data_dir, account_id)?;
+    let encrypted_path = encrypted_path(data_dir, row.storage_id())?;
     let encrypted = fs::read(&encrypted_path)
         .map_err(|error| format!("无法读取加密账号 {}：{error}", encrypted_path.display()))?;
     let auth = unprotect(&encrypted)?;
@@ -467,14 +609,35 @@ fn load_saved_auth(data_dir: &Path, account_id: &str) -> Result<Vec<u8>, String>
 }
 
 fn read_index(data_dir: &Path) -> Result<AccountIndex, String> {
+    let index = read_any_index(data_dir)?;
+    if index.version != INDEX_VERSION {
+        return Err("账号索引尚未完成迁移，请重试恢复".into());
+    }
+    Ok(index)
+}
+
+fn read_any_index(data_dir: &Path) -> Result<AccountIndex, String> {
     let path = index_path(data_dir);
-    if !path.exists() {
+    recovery::checked_path(&path)?;
+    if !path.try_exists().map_err(|_| "无法访问账号索引")? {
         return Ok(AccountIndex::default());
     }
     let bytes = fs::read(&path).map_err(|error| format!("无法读取账号索引：{error}"))?;
     let index: AccountIndex =
         serde_json::from_slice(&bytes).map_err(|error| format!("账号索引损坏：{error}"))?;
-    if index.version != INDEX_VERSION {
+    let mut ids = std::collections::HashSet::new();
+    let mut storage = std::collections::HashSet::new();
+    for row in &index.accounts {
+        if index.version == 1 && row.vault_key.is_some() {
+            return Err("旧账号索引包含未知密文位置".into());
+        }
+        validate_account_id(&row.id)?;
+        validate_account_id(row.storage_id())?;
+        if !ids.insert(row.id.to_lowercase()) || !storage.insert(row.storage_id().to_lowercase()) {
+            return Err("账号索引存在重复标识，请先恢复索引".into());
+        }
+    }
+    if !matches!(index.version, 1 | INDEX_VERSION) {
         return Err(format!("不支持的账号索引版本：{}", index.version));
     }
     Ok(index)
@@ -495,6 +658,7 @@ fn prune_switch_backups(data_dir: &Path, keep: usize) -> Result<(), String> {
     if !backup_dir.exists() {
         return Ok(());
     }
+    recovery::checked_path(&backup_dir)?;
     let mut backups = fs::read_dir(&backup_dir)
         .map_err(|error| format!("无法读取切换备份目录：{error}"))?
         .filter_map(Result::ok)
@@ -516,6 +680,7 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::fs::OpenOptions;
     use std::io::Write;
 
+    recovery::checked_path(path)?;
     let parent = path
         .parent()
         .ok_or_else(|| "目标文件没有父目录".to_string())?;
@@ -572,7 +737,6 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
 #[cfg(windows)]
 pub(crate) fn replace_auth_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    use std::fs::OpenOptions;
     use std::io::Write;
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::GetLastError;
@@ -584,20 +748,19 @@ pub(crate) fn replace_auth_file(path: &Path, bytes: &[u8]) -> Result<(), String>
         .parent()
         .ok_or_else(|| "认证文件没有父目录".to_string())?;
     fs::create_dir_all(parent).map_err(|error| format!("无法创建认证目录：{error}"))?;
+    recovery::checked_path(path)?;
     let temp = parent.join(".auth.json.codex-account-hub.tmp");
+    recovery::checked_path(&temp)?;
     if temp.exists() {
         fs::remove_file(&temp).map_err(|error| format!("无法清理旧切换临时文件：{error}"))?;
     }
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&temp)
-        .map_err(|error| format!("无法创建切换临时文件：{error}"))?;
-    file.write_all(bytes)
-        .map_err(|error| format!("无法写入切换临时文件：{error}"))?;
-    file.sync_all()
-        .map_err(|error| format!("无法同步切换临时文件：{error}"))?;
+    let mut file = crate::auth_file::create_temp(path, &temp)?;
+    let written = file.write_all(bytes).and_then(|_| file.sync_all());
     drop(file);
+    if let Err(e) = written {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("无法提交切换临时文件：{e}"));
+    }
 
     let source: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
     let destination: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -753,11 +916,11 @@ mod tests {
     }
 
     #[cfg(windows)]
-    const OLD: &[u8] = br#"{"tokens":{"access_token":"fixture-old","account_id":"fixture-a"}}"#;
+    const OLD: &[u8] = br#"{"tokens":{"id_token":"test.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF91c2VyX2lkIjoidXNlciJ9fQ.test","access_token":"fixture-old","account_id":"fixture-a"}}"#;
     #[cfg(windows)]
-    const NEW: &[u8] = br#"{"tokens":{"access_token":"fixture-renewed","account_id":"fixture-a"}}"#;
+    const NEW: &[u8] = br#"{"tokens":{"id_token":"test.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF91c2VyX2lkIjoidXNlciJ9fQ.test","access_token":"fixture-renewed","account_id":"fixture-a"}}"#;
     #[cfg(windows)]
-    const OTHER: &[u8] = br#"{"tokens":{"access_token":"fixture-other","account_id":"fixture-b"}}"#;
+    const OTHER: &[u8] = br#"{"tokens":{"id_token":"test.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF91c2VyX2lkIjoidXNlciJ9fQ.test","access_token":"fixture-other","account_id":"fixture-b"}}"#;
 
     #[cfg(windows)]
     #[test]
@@ -885,9 +1048,15 @@ mod tests {
         )
         .unwrap();
         let b = import_current(&fixture.0, other.to_str().unwrap(), None, None).unwrap();
-        let (saved, updated) =
-            complete_reauthorization(&fixture.0, main.to_str().unwrap(), &login, &a.id, None)
-                .unwrap();
+        let (saved, updated) = complete_reauthorization(
+            &fixture.0,
+            main.to_str().unwrap(),
+            &login,
+            &a.id,
+            None,
+            Some(OLD),
+        )
+        .unwrap();
         assert!(updated);
         assert_eq!(saved.label, "工作");
         assert_eq!(fs::read(main.join("auth.json")).unwrap(), NEW);
@@ -907,9 +1076,15 @@ mod tests {
         let login = fixture.home("login", NEW);
         let a = import_current(&fixture.0, main.to_str().unwrap(), None, None).unwrap();
         fs::write(main.join("auth.json"), OTHER).unwrap();
-        let (_, updated) =
-            complete_reauthorization(&fixture.0, main.to_str().unwrap(), &login, &a.id, None)
-                .unwrap();
+        let (_, updated) = complete_reauthorization(
+            &fixture.0,
+            main.to_str().unwrap(),
+            &login,
+            &a.id,
+            None,
+            Some(OLD),
+        )
+        .unwrap();
         assert!(!updated);
         assert_eq!(fs::read(main.join("auth.json")).unwrap(), OTHER);
         assert_eq!(load_saved_auth(&fixture.0, &a.id).unwrap(), NEW);
@@ -923,16 +1098,30 @@ mod tests {
         let login = fixture.home("login", OTHER);
         let a = import_current(&fixture.0, main.to_str().unwrap(), None, None).unwrap();
         assert!(
-            complete_reauthorization(&fixture.0, main.to_str().unwrap(), &login, &a.id, None)
-                .is_err()
+            complete_reauthorization(
+                &fixture.0,
+                main.to_str().unwrap(),
+                &login,
+                &a.id,
+                None,
+                Some(OLD)
+            )
+            .is_err()
         );
         assert_eq!(fs::read(main.join("auth.json")).unwrap(), OLD);
         assert_eq!(load_saved_auth(&fixture.0, &a.id).unwrap(), OLD);
         fs::write(login.join("auth.json"), NEW).unwrap();
         fs::create_dir(main.join(".auth.json.codex-account-hub.tmp")).unwrap();
         assert!(
-            complete_reauthorization(&fixture.0, main.to_str().unwrap(), &login, &a.id, None)
-                .is_err()
+            complete_reauthorization(
+                &fixture.0,
+                main.to_str().unwrap(),
+                &login,
+                &a.id,
+                None,
+                Some(OLD)
+            )
+            .is_err()
         );
         assert_eq!(fs::read(main.join("auth.json")).unwrap(), OLD);
         assert_eq!(load_saved_auth(&fixture.0, &a.id).unwrap(), OLD);
@@ -988,8 +1177,8 @@ mod tests {
 
     #[test]
     fn identity_is_stable_for_same_account() {
-        let a = br#"{"tokens":{"access_token":"one","account_id":"account-1"}}"#;
-        let b = br#"{"tokens":{"access_token":"two","account_id":"account-1"}}"#;
+        let a = br#"{"tokens":{"id_token":"test.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF91c2VyX2lkIjoidXNlciJ9fQ.test","access_token":"one","account_id":"account-1"}}"#;
+        let b = br#"{"tokens":{"id_token":"test.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF91c2VyX2lkIjoidXNlciJ9fQ.test","access_token":"two","account_id":"account-1"}}"#;
         assert_eq!(auth_identity(a).unwrap(), auth_identity(b).unwrap());
     }
 
@@ -1046,6 +1235,8 @@ mod tests {
         let other_id = "bbbbbbbbbbbbbbbbbbbbbbbb";
         let account = SavedAccount {
             id: account_id.to_string(),
+            vault_key: None,
+            identity_pending: false,
             label: "旧名称".to_string(),
             email: None,
             plan_type: None,
@@ -1113,5 +1304,174 @@ mod tests {
                 .any(|window| window == secret)
         );
         assert_eq!(unprotect(&encrypted).unwrap(), secret);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn migrates_v1_in_place_and_keeps_ambiguous_or_unreadable_rows_locked() {
+        let f = Fixture::new();
+        let main = f.home("main", OLD);
+        let legacy = identity::legacy_key(OLD).unwrap();
+        let key = auth_identity(OLD).unwrap();
+        let old_path = encrypted_path(&f.0, &legacy).unwrap();
+        let encrypted = protect(OLD).unwrap();
+        atomic_write(&old_path, &encrypted).unwrap();
+        let unknown = "abcdef123456abcdef123456";
+        let index = serde_json::json!({"version":1,"accounts":[
+            {"id":legacy,"label":"账号 A","email":null,"planType":"plus","importedAt":20},
+            {"id":unknown,"label":"待核验","email":null,"planType":null,"importedAt":30}
+        ]});
+        fs::write(index_path(&f.0), index.to_string()).unwrap();
+        assert!(migrate(&f.0).unwrap().is_some());
+        assert!(migrate(&f.0).unwrap().is_none());
+        let rows = list_accounts(&f.0).unwrap();
+        assert_eq!(rows[0].id, key);
+        assert_eq!(rows[0].storage_id(), legacy);
+        assert_eq!(fs::read(&old_path).unwrap(), encrypted);
+        assert_eq!(load_saved_auth(&f.0, &key).unwrap(), OLD);
+        assert!(rows[1].identity_pending);
+        assert!(delete_account(&f.0, unknown, Some(&key)).is_err());
+        assert!(prepare_isolated_home(&f.0, unknown).is_err());
+        assert!(activate_account(&f.0, unknown, main.to_str().unwrap()).is_err());
+        let isolated = prepare_isolated_home(&f.0, &key).unwrap();
+        fs::write(isolated.join("auth.json"), NEW).unwrap();
+        let report = recovery::run(&f.0, Ok(main.to_str().unwrap().into()));
+        assert!(!report.needs_attention);
+        assert_eq!(load_saved_auth(&f.0, &key).unwrap(), NEW);
+        assert!(!isolated.join("auth.json").exists());
+        let login = f.home("login", NEW);
+        let (row, updated) =
+            complete_reauthorization(&f.0, main.to_str().unwrap(), &login, &key, None, Some(OLD))
+                .unwrap();
+        assert!(updated);
+        assert_eq!(row.label, "账号 A");
+        assert!(!encrypted_path(&f.0, &key).unwrap().exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rechecks_pending_legacy_credentials_after_transient_failure() {
+        let f = Fixture::new();
+        let legacy = identity::legacy_key(OLD).unwrap();
+        let index = serde_json::json!({"version":1,"accounts":[
+            {"id":legacy,"label":"旧账号","importedAt":20}
+        ]});
+        fs::write(index_path(&f.0), index.to_string()).unwrap();
+        migrate(&f.0).unwrap();
+        assert!(list_accounts(&f.0).unwrap()[0].identity_pending);
+        atomic_write(
+            &encrypted_path(&f.0, &legacy).unwrap(),
+            &protect(OLD).unwrap(),
+        )
+        .unwrap();
+        assert!(migrate(&f.0).unwrap().is_some());
+        let key = auth_identity(OLD).unwrap();
+        verify_saved_target(&f.0, &key).unwrap();
+        assert!(!f.0.join("runtime").join(legacy).join("auth.json").exists());
+        assert!(migrate(&f.0).unwrap().is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn changed_current_login_blocks_reauthorization_and_isolation_respects_store() {
+        let f = Fixture::new();
+        let main = f.home("main", OLD);
+        let home = main.to_str().unwrap();
+        let row = import_current(&f.0, home, None, None).unwrap();
+        let login = f.home("login", NEW);
+        fs::write(main.join("auth.json"), NEW).unwrap();
+        assert!(complete_reauthorization(&f.0, home, &login, &row.id, None, Some(OLD)).is_err());
+        assert_eq!(load_saved_auth(&f.0, &row.id).unwrap(), OLD);
+        assert_eq!(read_optional_auth(home).unwrap().unwrap(), NEW);
+        let isolated = row.runtime_home(&f.0);
+        fs::create_dir_all(&isolated).unwrap();
+        fs::write(
+            isolated.join("config.toml"),
+            "cli_auth_credentials_store='keyring'",
+        )
+        .unwrap();
+        assert!(prepare_isolated_home(&f.0, &row.id).is_err());
+        assert!(!isolated.join("auth.json").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn duplicate_addition_cannot_replace_current_or_existing_authorization() {
+        let f = Fixture::new();
+        let main = f.home("main", OLD);
+        let home = main.to_str().unwrap();
+        let a = auth_identity(NEW).unwrap();
+        assert!(ensure_new_login(&f.0, home, &a).is_err());
+        import_current(&f.0, home, None, None).unwrap();
+        assert!(
+            ensure_new_login(&f.0, home, &a)
+                .unwrap_err()
+                .contains("重新授权")
+        );
+        let other = f.home("other", OTHER);
+        let b = import_current(&f.0, other.to_str().unwrap(), None, None).unwrap();
+        assert!(ensure_new_login(&f.0, home, &b.id).is_err());
+        let login = f.home("login", NEW);
+        complete_reauthorization(&f.0, home, &login, &a, None, Some(OLD)).unwrap();
+        checked_switch(&f.0, &b.id, home, Some(NEW.to_vec())).unwrap();
+        checked_switch(&f.0, &a, home, Some(OTHER.to_vec())).unwrap();
+        assert_eq!(read_optional_auth(home).unwrap().unwrap(), NEW);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn external_write_during_verification_is_not_rolled_back_or_deleted() {
+        let f = Fixture::new();
+        for existing in [true, false] {
+            let main = f.home(if existing { "exists" } else { "empty" }, OLD);
+            if !existing {
+                fs::remove_file(main.join("auth.json")).unwrap();
+            }
+            let error = replace_current_auth_verified(
+                &f.0,
+                main.to_str().unwrap(),
+                NEW,
+                &auth_identity(NEW).unwrap(),
+                false,
+                |path| {
+                    fs::write(path, OTHER).unwrap();
+                    Err("changed".into())
+                },
+            )
+            .unwrap_err();
+            assert!(error.contains("未强行回滚"));
+            assert_eq!(fs::read(main.join("auth.json")).unwrap(), OTHER);
+            recovery::ensure_no_pending(&f.0).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn switch_aborts_on_changed_session_and_refuses_unknown_documents() {
+        let f = Fixture::new();
+        let main = f.home("main", NEW);
+        let home = main.to_str().unwrap();
+        let target = f.home("target", OTHER);
+        let row = import_current(&f.0, target.to_str().unwrap(), None, None).unwrap();
+        assert!(checked_switch(&f.0, &row.id, home, Some(OLD.to_vec())).is_err());
+        assert_eq!(fs::read(main.join("auth.json")).unwrap(), NEW);
+        let unknown = br#"{"auth_mode":"future","credentials":{}}"#;
+        fs::write(main.join("auth.json"), unknown).unwrap();
+        assert!(checked_switch(&f.0, &row.id, home, Some(unknown.to_vec())).is_err());
+        assert_eq!(fs::read(main.join("auth.json")).unwrap(), unknown);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn isolated_query_cannot_overwrite_a_new_login_of_the_same_user() {
+        let f = Fixture::new();
+        let first = identity::fixture("user", "team", "one");
+        let next = identity::fixture("user", "team", "two");
+        let main = f.home("main", &first);
+        let a = import_current(&f.0, main.to_str().unwrap(), None, None).unwrap();
+        let isolated = prepare_isolated_home(&f.0, &a.id).unwrap();
+        fs::write(isolated.join("auth.json"), &next).unwrap();
+        assert!(finish_isolated_home(&f.0, &a.id, &isolated).is_err());
+        assert_eq!(load_saved_auth(&f.0, &a.id).unwrap(), first);
     }
 }

@@ -189,7 +189,13 @@ export function sanitizeAccountResult(result) {
 }
 
 export function sanitizeRateLimitsResult(result) {
+  const groups = result?.rateLimitsByLimitId ?? result?.rate_limits_by_limit_id;
   return {
+    rateLimitsByLimitId: Object.fromEntries(Object.entries(groups ?? {}).filter(([,v])=>v && typeof v==="object").map(([id,v])=>[id,{
+      limitName:v.limitName ?? v.limit_name ?? null,
+      normalModelSlug:v.normalModelSlug ?? v.normal_model_slug ?? null,
+      ...sanitizeRateLimits(v),
+    }])),
     ordinaryUsageAllowed: result?.ordinaryUsageAllowed ?? null,
     rateLimits: sanitizeRateLimits(result?.rateLimits),
     additionalRateLimits: Array.isArray(result?.additionalRateLimits)
@@ -255,7 +261,7 @@ function numberOrNull(value) {
 }
 
 function unixSecondsToIso(value) {
-  if (!Number.isFinite(value)) return null;
+  if (!Number.isFinite(value) || value<=0 || value>253402300799) return null;
   return new Date(value * 1_000).toISOString();
 }
 

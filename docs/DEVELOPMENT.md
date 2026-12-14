@@ -45,7 +45,14 @@ npm run check
 cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
-Rust 测试中有一项真实 Codex 进程检测测试默认忽略，避免测试过程关闭或操作用户正在运行的 Codex。
+Rust 测试默认跳过三项依赖真实安装环境的检查。以下两项使用空的临时 Codex Home 验证本机 CLI 能力和 App Server 初始化。另一项检查正在运行的桌面进程。
+
+```powershell
+cargo test --manifest-path src-tauri/Cargo.toml --lib installed_cli_capabilities -- --ignored --nocapture
+cargo test --manifest-path src-tauri/Cargo.toml --lib isolated_runtime_handshake -- --ignored --nocapture
+```
+
+v0.8.0 新增旧索引升级与重试、重复添加、同工作区不同用户、重新登录冲突、只读配置、隔离目录清理和条件回滚测试。界面回归覆盖只读提示、待核验账号、退出超时二次确认及离线选择。
 
 账号恢复测试使用独立临时目录和假凭据，覆盖当前账号重新授权、授权后切换往返、外部换号、错误账号拒绝覆盖、主认证缺失或损坏恢复，以及缓存身份校验。
 
@@ -60,6 +67,10 @@ npm run test:ui
 ```
 
 运行浏览器回归需要额外可用的 Playwright 模块，默认使用本机 Microsoft Edge。可设置 `PLAYWRIGHT_MODULE` 为已安装 Playwright 的模块目录，设置 `TEST_BROWSER_CHANNEL` 选择其他已安装浏览器渠道。测试构建仅保存在内存中，不覆盖正式 `dist/`，运行结束自动关闭浏览器和本机测试服务器。
+
+v0.9.0 的 Rust 生产解析器和 Node 探针共用 `test/fixtures/usage-multi.json`。该样例只包含虚构数据。浏览器回归还验证附加额度、最小窗口布局、诊断、托盘、提醒阈值与恢复去重。测试拦截通知命令，不会向 Windows 发送真实通知。
+
+发布前可在测试机安装 NSIS 包，确认任务栏区域显示当前账号摘要，并验证开启和关闭系统提醒的效果。开发进程的应用标识和安装后的快捷方式可能不同。
 
 ## 构建 Windows 安装包
 
@@ -107,6 +118,9 @@ src-tauri/src/
   recovery.rs             加密事务及临时认证恢复
   child_process.rs        Windows 子进程托管和身份核验
   codex_desktop.rs        Codex 桌面进程关闭与重启
+  compatibility.rs        认证存储、配置及提交锁
+  identity.rs             用户、工作区及登录会话一致性
+  auth_file.rs            Windows 认证文件访问控制
   lib.rs                  Tauri commands 与操作互斥
 ```
 

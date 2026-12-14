@@ -6,7 +6,7 @@ import ts from "typescript";
 // Transpile the production helpers so the suite also runs on Node 22 without TS flags.
 const source = await readFile(new URL("../src/dashboard-state.ts", import.meta.url), "utf8");
 const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext } });
-const { parseAutoRefresh, snapshotForAccount, isSnapshotStale } = await import(
+const { parseAutoRefresh, snapshotForAccount, isSnapshotStale, quotaAlert, shareQuery, runLimited } = await import(
   `data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`
 );
 
@@ -33,4 +33,40 @@ test("cached usage becomes stale after 30 minutes, without changing quota values
   assert.equal(isSnapshotStale(snapshot, 100_000 + 30 * 60_000), true);
   assert.equal(isSnapshotStale(null, Date.now()), false);
   assert.equal(snapshot.primary.remainingPercent, 70);
+});
+
+test("quota signals require fresh matching observations and explicit recovery", () => {
+  const s = (n,allowed,id="a") => ({ accountId:id, capturedAt:99, primary:{remainingPercent:n}, ordinaryUsageAllowed:allowed });
+  assert.equal(quotaAlert(null,s(5,false)),null);
+  assert.equal(quotaAlert(s(80,true),s(5,false,"other")),null);
+  assert.equal(quotaAlert(s(80,true),s(10,true)),"low");
+  assert.equal(quotaAlert(s(10,true),s(1,true)),null);
+  assert.equal(quotaAlert(s(80,true),s(80,false)),"blocked");
+  assert.equal(quotaAlert(s(0,false),s(100,null)),null);
+  assert.equal(quotaAlert(s(0,false),s(100,true)),"recovered");
+  assert.equal(quotaAlert(s(0,false),{...s(100,true),capturedAt:45}),null);
+});
+
+test("duplicate quota calls share work and release on failure", async () => {
+  const map = new Map();
+  let calls=0;
+  const run = async () => { calls++; throw Error("offline"); };
+  const a=shareQuery(map,"a",run);
+  const b=shareQuery(map,"a",run);
+  assert.equal(a,b);
+  await assert.rejects(a,/offline/);
+  assert.equal(calls,1);
+  assert.equal(map.size,0);
+  assert.equal(await shareQuery(map,"a",async()=>10),10);
+});
+
+test("bounded refresh respects parallelism and processes every account", async () => {
+  let active=0,max=0;
+  const ids=[];
+  await runLimited([1,2,3,4,5],2,async id=>{
+    max=Math.max(max,++active);ids.push(id);
+    await Promise.resolve();active--;
+  });
+  assert.equal(max,2);
+  assert.deepEqual(ids,[1,2,3,4,5]);
 });
