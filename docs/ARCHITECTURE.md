@@ -109,7 +109,9 @@ v2 账号 ID 取带版本的用户与工作区组合的 SHA-256 前 24 位十六
 
 `codex_desktop/activity.rs` 只读查询 Codex Home 下 `sqlite/codex.db` 中 `active_chat_turns` 表的记录是否存在，按主进程创建时间过滤旧实例记录。使用支持 [WAL](https://www.sqlite.org/wal.html) 的普通只读连接，避免漏掉刚开始或结束的任务。活动标志是桌面端内部实现，可能随版本变化。发现活动返回 `desktop_busy`。数据库不可读、表结构不兼容、无法核实窗口或焦点、存在原生确认框时返回 `desktop_unavailable`。这两种情况只允许取消或正常重试。
 
-`codex_desktop/native_quit.rs` 只在管理器或已核验的 Codex 位于前台时尝试激活。窗口已最小化时恢复窗口，仅托盘驻留时通过包入口唤起原实例。核对程序身份、窗口类、前台窗口、焦点、菜单和组合键状态后，用一次 [SendInput](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-sendinput) 发送退出快捷键。系统输入无法绑定特定窗口，因此在发送前最后一次检查焦点。不会自动确认 Codex 弹窗。
+`codex_desktop/native_quit.rs` 在管理器位于前台时通过包入口唤起仅驻留托盘的实例，或请求还原最小化的窗口。还原完成后才尝试激活同一主窗口，最多请求 4 次，期间每隔 75 毫秒检查一次，最多检查 60 次。其他应用接管前台、主窗口换成另一个窗口或出现确认框时停止操作。
+
+连续 3 次确认同一窗口已获得键盘焦点后，再次检查活动任务和进程身份。系统输入无法绑定特定窗口，因此在发送前最后一次检查窗口类、对话框、前台窗口、焦点、菜单和按键状态。用一次 [SendInput](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-sendinput) 发送退出快捷键，不重发快捷键，也不会自动确认 Codex 弹窗。
 
 每 200 毫秒检查桌面进程，退出即继续。常规等待约 12 秒，临近截止仍有进程退出时，给其他进程再留约 2 秒，最多 70 个轮询间隔。正常退出已发出、仍未退出且未发现活动或确认框时才返回 `desktop_exit_timeout`。后端保留一次性进程快照两分钟，绑定操作、目标账号和离线选项。单独确认强制关闭后，再次验证目标、活动状态和进程身份，先处理主进程，再检查仍存活的辅助进程。新实例出现时停止操作。
 

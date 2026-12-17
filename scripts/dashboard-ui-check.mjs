@@ -137,7 +137,7 @@ export async function invoke(command, args = {}) {
     case 'update_tray_current_account': state.tray=args; return;
     case 'notify_quota': state.notifications.push(args.kind); return;
     case 'open_release_page': state.opened=true; return;
-    case 'diagnose_environment': return {version:'1.2.1',cli:'fixture',source:'桌面安装包',login:true,handshake:true,desktop:true,mode:'file',reason:null,pending:0,concurrency:3};
+    case 'diagnose_environment': return {version:'1.2.2',cli:'fixture',source:'桌面安装包',login:true,handshake:true,desktop:true,mode:'file',reason:null,pending:0,concurrency:3};
     default: throw new Error('Unexpected test command: ' + command);
   }
 }
@@ -643,7 +643,7 @@ try {
 
     for (const [code, title, message] of [
       ["desktop_busy", "Codex 仍有活动会话", "请等待当前会话结束。"],
-      ["desktop_unavailable", "暂时无法退出 Codex", "无法确认桌面端状态。"],
+      ["desktop_unavailable", "暂时无法退出 Codex", "Windows 未允许激活 Codex 窗口。请先打开 Codex，再回到账号管理器重试。"],
     ]) {
       for (const switching of [true, false]) {
         const action = switching ? "切换账号" : "单独重启";

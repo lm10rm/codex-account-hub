@@ -10,11 +10,15 @@ use windows_sys::{
     core::BOOL,
 };
 
-fn unavailable() -> ExitError {
-    ExitError::Unavailable(
-        "无法安全激活 Codex 窗口。请保持账号管理器在前台重试，或从系统托盘退出 Codex 后重试。"
-            .into(),
-    )
+const FOCUS_LOST: &str = "前台窗口已改变。请回到账号管理器重试，切换期间不要操作其他窗口。";
+const WINDOW_CHANGED: &str = "Codex 主窗口已变化。请打开要使用的 Codex 窗口后重试。";
+const INPUT_BUSY: &str = "检测到按键或鼠标仍被按住。请松开后重试。";
+const NOT_READY: &str = "Codex 窗口尚未获得键盘焦点。请先打开 Codex 主窗口再重试。";
+const ACTIVATION_DENIED: &str =
+    "Windows 未允许激活 Codex 窗口。请先打开 Codex，再回到账号管理器重试。";
+
+fn unavailable(message: &str) -> ExitError {
+    ExitError::Unavailable(message.into())
 }
 
 fn owner(window: HWND) -> u32 {
@@ -41,7 +45,7 @@ fn windows(pid: u32) -> Result<Vec<HWND>, ExitError> {
         handles: vec![],
     };
     if unsafe { EnumWindows(Some(collect), &mut list as *mut Visible as LPARAM) } == 0 {
-        return Err(unavailable());
+        return Err(unavailable("无法读取 Codex 窗口列表，请稍后重试。"));
     }
     Ok(list.handles)
 }
@@ -92,7 +96,7 @@ fn verify_process(main: &CodexProcess) -> Result<(), ExitError> {
     {
         Ok(())
     } else {
-        Err(unavailable())
+        Err(unavailable("Codex 进程已变化。请确认桌面端状态后重试。"))
     }
 }
 
@@ -105,73 +109,200 @@ fn input_clear() -> bool {
     .all(|&key| unsafe { GetAsyncKeyState(i32::from(key)) >= 0 })
 }
 
-fn foreground_ok(target: HWND, pid: u32) -> bool {
+fn check_focus(target: HWND, pid: u32) -> Result<(), &'static str> {
     let mut info = GUITHREADINFO {
         cbSize: size_of::<GUITHREADINFO>() as u32,
         ..Default::default()
     };
     let blocked = GUI_INMENUMODE | GUI_INMOVESIZE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE;
     unsafe {
-        GetGUIThreadInfo(0, &mut info) != 0
-            && info.flags & blocked == 0
-            && info.hwndCapture.is_null()
-            && info.hwndActive == target
-            && !info.hwndFocus.is_null()
-            && GetAncestor(info.hwndFocus, GA_ROOT) == target
-            && IsWindowEnabled(target) != 0
-            && IsIconic(target) == 0
-            && is_main(target, pid)
-            && input_clear()
-            && GetForegroundWindow() == target
+        if GetGUIThreadInfo(0, &mut info) == 0 {
+            return Err("无法读取 Windows 焦点状态。请在交互式桌面上重试。");
+        }
+        if info.flags & blocked != 0 || !info.hwndCapture.is_null() {
+            return Err("窗口正在处理菜单或鼠标操作。请关闭菜单并松开鼠标后重试。");
+        }
+        if info.hwndActive != target
+            || info.hwndFocus.is_null()
+            || GetAncestor(info.hwndFocus, GA_ROOT) != target
+            || IsWindowEnabled(target) == 0
+            || IsIconic(target) != 0
+        {
+            return Err(NOT_READY);
+        }
+        if !is_main(target, pid) {
+            return Err(WINDOW_CHANGED);
+        }
+        if !input_clear() {
+            return Err(INPUT_BUSY);
+        }
+        if GetForegroundWindow() != target {
+            return Err(FOCUS_LOST);
+        }
     }
+    Ok(())
+}
+
+enum View<W> {
+    Waiting(&'static str),
+    Tray,
+    Minimized(W),
+    Background(W),
+    Foreground(W, Result<(), &'static str>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Request<W> {
+    Wake,
+    Restore(W),
+    Focus(W),
+}
+
+fn observe(pid: u32, pinned: Option<HWND>) -> Result<View<HWND>, ExitError> {
+    check_dialog(pid)?;
+    let foreground = unsafe { GetForegroundWindow() };
+    match owner(foreground) {
+        0 => return Ok(View::Waiting(NOT_READY)),
+        current if current == pid => {
+            if !is_main(foreground, pid) {
+                return Ok(View::Waiting("请先在 Codex 中切回主窗口，再重试正常退出。"));
+            }
+            return Ok(View::Foreground(foreground, check_focus(foreground, pid)));
+        }
+        current if current == std::process::id() => {}
+        _ => return Err(unavailable(FOCUS_LOST)),
+    }
+    if !input_clear() {
+        return Ok(View::Waiting(INPUT_BUSY));
+    }
+    let target = match pinned {
+        Some(w) if is_main(w, pid) => w,
+        Some(_) => return Err(unavailable(WINDOW_CHANGED)),
+        None => {
+            let Some(w) = windows(pid)?
+                .into_iter()
+                .filter(|&w| is_main(w, pid))
+                .min_by_key(|&w| unsafe { IsIconic(w) != 0 })
+            else {
+                return Ok(View::Tray);
+            };
+            w
+        }
+    };
+    Ok(if unsafe { IsIconic(target) } != 0 {
+        View::Minimized(target)
+    } else {
+        View::Background(target)
+    })
+}
+
+// Each tick is 75 ms. A successful Windows request is not evidence of focus.
+// Keep checking the same window and require 150 ms of stable focus before returning.
+fn wait_for_focus<W: Copy + Eq>(
+    mut observe: impl FnMut(Option<W>) -> Result<View<W>, ExitError>,
+    mut request: impl FnMut(Request<W>) -> Result<bool, ExitError>,
+    mut pause: impl FnMut(),
+) -> Result<W, ExitError> {
+    let mut pinned = None;
+    let mut woke = false;
+    let mut restoring = false;
+    let mut attempts = 0;
+    let mut next = 0;
+    let mut stable = 0;
+    let mut reason = NOT_READY;
+    for tick in 0..60 {
+        if tick > 0 {
+            pause();
+        }
+        let view = observe(pinned)?;
+        if let View::Minimized(w) | View::Background(w) | View::Foreground(w, _) = view
+            && *pinned.get_or_insert(w) != w
+        {
+            return Err(unavailable(WINDOW_CHANGED));
+        }
+        if !matches!(view, View::Foreground(_, Ok(()))) {
+            stable = 0;
+        }
+        match view {
+            View::Waiting(message) => reason = message,
+            View::Tray => {
+                if !woke {
+                    request(Request::Wake)?;
+                    woke = true;
+                }
+                reason = "从托盘唤起 Codex 后仍未找到主窗口。请打开主窗口后重试。";
+            }
+            View::Minimized(w) => {
+                // SW_RESTORE is asynchronous. Never activate a still-minimized window.
+                if !restoring {
+                    if !request(Request::Restore(w))? {
+                        return Err(unavailable(
+                            "无法还原最小化的 Codex 窗口。请手动还原后重试。",
+                        ));
+                    }
+                    restoring = true;
+                }
+                reason = "Codex 窗口还原超时。请手动还原后重试。";
+            }
+            View::Background(w) => {
+                if attempts < 4 && tick >= next {
+                    let accepted = request(Request::Focus(w))?;
+                    attempts += 1;
+                    next = tick + if accepted { 8 } else { 4 };
+                    reason = if accepted {
+                        "Codex 窗口未能保持在前台。请保持账号管理器在前台重试。"
+                    } else {
+                        ACTIVATION_DENIED
+                    };
+                }
+            }
+            View::Foreground(_, Err(message)) => reason = message,
+            View::Foreground(w, Ok(())) => {
+                stable += 1;
+                if stable == 3 {
+                    return Ok(w);
+                }
+                reason = NOT_READY;
+            }
+        }
+    }
+    Err(unavailable(reason))
 }
 
 fn focus(main: &CodexProcess) -> Result<HWND, ExitError> {
-    let hub = std::process::id();
-    let mut activated = false;
-    let mut requested = None;
-    // Do not take focus back from a different application. If only the tray
-    // process remains, ask the package to show its window and pin the original PID.
-    for _ in 0..40 {
-        let foreground = unsafe { GetForegroundWindow() };
-        let current = owner(foreground);
-        if current != hub && current != main.pid && current != 0 {
-            return Err(unavailable());
-        }
-        check_dialog(main.pid)?;
-        if current == main.pid && is_main(foreground, main.pid) {
-            if requested.is_some_and(|window| window != foreground) {
-                return Err(unavailable());
+    verify_process(main)?;
+    wait_for_focus(
+        |pinned| observe(main.pid, pinned),
+        |request| {
+            verify_process(main)?;
+            check_dialog(main.pid)?;
+            if let Request::Restore(w) | Request::Focus(w) = request
+                && !is_main(w, main.pid)
+            {
+                return Err(unavailable(WINDOW_CHANGED));
             }
-            if foreground_ok(foreground, main.pid) {
-                return Ok(foreground);
+            let current = owner(unsafe { GetForegroundWindow() });
+            // The previous asynchronous request can finish during verification.
+            // Observe again before doing anything to the newly active window.
+            if current == main.pid {
+                return Ok(true);
             }
-        } else if current == hub && input_clear() {
-            let target = windows(main.pid)?
-                .into_iter()
-                .find(|&w| is_main(w, main.pid));
-            if let Some(window) = target {
-                if requested.is_none() {
-                    verify_process(main)?;
-                    if owner(unsafe { GetForegroundWindow() }) != hub || !is_main(window, main.pid)
-                    {
-                        return Err(unavailable());
-                    }
-                    if unsafe { IsIconic(window) } != 0 {
-                        unsafe { ShowWindowAsync(window, SW_RESTORE) };
-                    }
-                    unsafe { SetForegroundWindow(window) };
-                    requested = Some(window);
-                }
-            } else if !activated {
-                verify_process(main)?;
-                activate(&main.app_id)?;
-                activated = true;
+            if current != std::process::id() {
+                return Err(unavailable(FOCUS_LOST));
             }
-        }
-        thread::sleep(Duration::from_millis(75));
-    }
-    Err(unavailable())
+            if !input_clear() {
+                return Err(unavailable(INPUT_BUSY));
+            }
+            match request {
+                Request::Wake => activate(&main.app_id)
+                    .map(|_| true)
+                    .map_err(|_| unavailable("无法从托盘唤起 Codex。请手动打开后重试。")),
+                Request::Restore(w) => Ok(unsafe { ShowWindowAsync(w, SW_RESTORE) } != 0),
+                Request::Focus(w) => Ok(unsafe { IsIconic(w) == 0 && SetForegroundWindow(w) != 0 }),
+            }
+        },
+        || thread::sleep(Duration::from_millis(75)),
+    )
 }
 
 fn key(code: VIRTUAL_KEY, up: bool) -> INPUT {
@@ -216,7 +347,9 @@ fn quit_if_idle<W>(
         }
         _ => {}
     }
-    Err(unavailable())
+    Err(unavailable(
+        "Windows 未完整发送退出快捷键。请从系统托盘退出 Codex 后重试。",
+    ))
 }
 
 pub(super) fn request(
@@ -225,21 +358,13 @@ pub(super) fn request(
 ) -> Result<(), ExitError> {
     quit_if_idle(
         idle,
-        || {
-            verify_process(main)?;
-            let target = focus(main)?;
-            // Let the activated tray window attach its menu and process mouse-up.
-            thread::sleep(Duration::from_millis(150));
-            Ok(target)
-        },
+        || focus(main),
         |target| {
             verify_process(main)?;
             check_dialog(main.pid)?;
             // SendInput is global. Check the exact foreground handle last and insert
             // the whole shortcut in one batch. Never target just the last active app.
-            foreground_ok(target, main.pid)
-                .then_some(())
-                .ok_or_else(unavailable)
+            check_focus(target, main.pid).map_err(unavailable)
         },
         |keys| unsafe {
             SendInput(keys.len() as u32, keys.as_ptr(), size_of::<INPUT>() as i32) as usize
@@ -260,6 +385,132 @@ mod tests {
                 (keyboard.wVk, keyboard.dwFlags)
             })
             .collect()
+    }
+
+    #[test]
+    fn waits_for_restore_and_retries_a_denied_activation_on_the_same_window() {
+        let tick = Cell::new(0);
+        let mut requests = vec![];
+        let result = wait_for_focus(
+            |pinned| {
+                assert_eq!(pinned, (tick.get() > 2).then_some(7));
+                Ok(match tick.get() {
+                    0..=1 => View::Tray,
+                    2..=4 => View::Minimized(7),
+                    5..=9 => View::Background(7),
+                    10 => View::Foreground(7, Err(NOT_READY)),
+                    _ => View::Foreground(7, Ok(())),
+                })
+            },
+            |request| {
+                requests.push((tick.get(), request));
+                Ok(tick.get() != 5)
+            },
+            || tick.set(tick.get() + 1),
+        );
+        assert_eq!(result, Ok(7));
+        assert_eq!(tick.get(), 13);
+        assert_eq!(
+            requests,
+            [
+                (0, Request::Wake),
+                (2, Request::Restore(7)),
+                (5, Request::Focus(7)),
+                (9, Request::Focus(7)),
+            ]
+        );
+    }
+
+    #[test]
+    fn accepted_activation_still_requires_stable_keyboard_focus() {
+        let tick = Cell::new(0);
+        let mut requests = vec![];
+        let result = wait_for_focus(
+            |_| {
+                Ok(match tick.get() {
+                    0..=8 => View::Background(7),
+                    11 => View::Foreground(7, Err(INPUT_BUSY)),
+                    _ => View::Foreground(7, Ok(())),
+                })
+            },
+            |request| {
+                requests.push((tick.get(), request));
+                Ok(true)
+            },
+            || tick.set(tick.get() + 1),
+        );
+        assert_eq!(result, Ok(7));
+        assert_eq!(tick.get(), 14);
+        assert_eq!(requests, [(0, Request::Focus(7)), (8, Request::Focus(7))]);
+    }
+
+    #[test]
+    fn repeated_denial_stops_without_sending_quit() {
+        let mut attempts = 0;
+        let result = quit_if_idle(
+            || Ok(()),
+            || {
+                wait_for_focus(
+                    |_| Ok(View::Background(7)),
+                    |request| {
+                        assert_eq!(request, Request::Focus(7));
+                        attempts += 1;
+                        Ok(false)
+                    },
+                    || {},
+                )
+            },
+            |_| panic!(),
+            |_| panic!(),
+        );
+        assert_eq!(result, Err(unavailable(ACTIVATION_DENIED)));
+        assert_eq!(attempts, 4);
+    }
+
+    #[test]
+    fn never_activates_a_window_that_stays_minimized() {
+        for accepted in [true, false] {
+            let mut requests = vec![];
+            let result = wait_for_focus(
+                |_| Ok(View::Minimized(42)),
+                |request| {
+                    requests.push(request);
+                    Ok(accepted)
+                },
+                || {},
+            );
+            assert_eq!(requests, [Request::Restore(42)]);
+            assert!(matches!(result, Err(ExitError::Unavailable(message))
+                if message.contains("还原") && message.contains("超时") == accepted));
+        }
+    }
+
+    #[test]
+    fn window_replacement_or_foreign_foreground_prevents_further_activation() {
+        for replaced in [true, false] {
+            let mut requests = vec![];
+            let result = wait_for_focus(
+                |pinned| match pinned {
+                    None => Ok(View::Background(7)),
+                    Some(_) if replaced => Ok(View::Foreground(8, Ok(()))),
+                    Some(_) => Err(unavailable(FOCUS_LOST)),
+                },
+                |request| {
+                    requests.push(request);
+                    Ok(true)
+                },
+                || {},
+            );
+            assert_eq!(requests, [Request::Focus(7)]);
+            assert_eq!(
+                result,
+                Err(unavailable(if replaced {
+                    WINDOW_CHANGED
+                } else {
+                    FOCUS_LOST
+                }))
+            );
+        }
     }
 
     #[test]
@@ -299,7 +550,13 @@ mod tests {
     fn active_or_unknown_desktop_never_activates_or_sends_keys() {
         for busy in [true, false] {
             let result = quit_if_idle::<()>(
-                || Err(if busy { ExitError::Busy } else { unavailable() }),
+                || {
+                    Err(if busy {
+                        ExitError::Busy
+                    } else {
+                        unavailable(NOT_READY)
+                    })
+                },
                 || panic!(),
                 |_| panic!(),
                 |_| panic!(),
@@ -327,7 +584,12 @@ mod tests {
             |_| panic!(),
         );
         assert_eq!(result, Err(ExitError::Busy));
-        let result = quit_if_idle(|| Ok(()), || Ok(7), |_| Err(unavailable()), |_| panic!());
+        let result = quit_if_idle(
+            || Ok(()),
+            || Ok(7),
+            |_| Err(unavailable(FOCUS_LOST)),
+            |_| panic!(),
+        );
         assert!(matches!(result, Err(ExitError::Unavailable(_))));
     }
 
@@ -365,7 +627,7 @@ mod tests {
         assert!(windows.iter().any(|&w| is_main(w, main.pid)));
         let current = unsafe { GetForegroundWindow() };
         if owner(current) == main.pid {
-            assert!(foreground_ok(current, main.pid));
+            check_focus(current, main.pid).unwrap();
         }
     }
 }
