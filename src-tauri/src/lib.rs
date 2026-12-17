@@ -77,11 +77,26 @@ struct OperationState {
     gate: tokio::sync::RwLock<()>,
     query_slots: tokio::sync::Semaphore,
     queries: Mutex<std::collections::HashSet<String>>,
+    desktop: Arc<codex_desktop::ExitController>,
 }
 
 struct QueryGuard<'a>(&'a OperationState, String);
 
 impl OperationState {
+    async fn close_desktop(
+        &self,
+        action: codex_desktop::Action,
+        force: bool,
+    ) -> Result<codex_desktop::Closed, SwitchError> {
+        let desktop = self.desktop.clone();
+        tokio::task::spawn_blocking(move || desktop.close(action, force))
+            .await
+            .map_err(|_| {
+                SwitchError::desktop("无法确认 Codex 桌面端退出，请手动退出后重试".into())
+            })?
+            .map_err(SwitchError::from)
+    }
+
     fn claim(&self, id: String) -> Result<QueryGuard<'_>, String> {
         if !self
             .queries
@@ -115,6 +130,7 @@ impl Default for OperationState {
             gate: tokio::sync::RwLock::new(()),
             query_slots: tokio::sync::Semaphore::new(MAX_CONCURRENT_USAGE_QUERIES),
             queries: Mutex::default(),
+            desktop: Arc::default(),
         }
     }
 }
@@ -137,11 +153,80 @@ struct ReauthorizationOutcome {
     current_auth_updated: bool,
 }
 
+#[derive(Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum SwitchCode {
+    DesktopBusy,
+    DesktopUnavailable,
+    DesktopExitTimeout,
+    DesktopExit,
+    RecoveryRequired,
+    SwitchFailed,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct SwitchError {
+    code: SwitchCode,
+    message: String,
+}
+
+impl SwitchError {
+    fn desktop(message: String) -> Self {
+        Self {
+            code: SwitchCode::DesktopExit,
+            message,
+        }
+    }
+
+    fn account(message: String, data_dir: &std::path::Path, isolated: &std::path::Path) -> Self {
+        if recovery::has_journal(data_dir) == Ok(true) || recovery::has_isolated_leftovers(isolated)
+        {
+            Self {
+                code: SwitchCode::RecoveryRequired,
+                message,
+            }
+        } else {
+            message.into()
+        }
+    }
+}
+
+impl From<codex_desktop::ExitError> for SwitchError {
+    fn from(error: codex_desktop::ExitError) -> Self {
+        match error {
+            codex_desktop::ExitError::Busy => Self {
+                code: SwitchCode::DesktopBusy,
+                message: "Codex 仍有活动任务。请等任务完成或在 Codex 中停止任务，再重试正常退出。"
+                    .into(),
+            },
+            codex_desktop::ExitError::Unavailable(message) => Self {
+                code: SwitchCode::DesktopUnavailable,
+                message,
+            },
+            codex_desktop::ExitError::TimedOut => Self {
+                code: SwitchCode::DesktopExitTimeout,
+                message: "Codex 桌面端尚未退出，可能仍在后台运行。".into(),
+            },
+            codex_desktop::ExitError::Failed(message) => Self::desktop(message),
+        }
+    }
+}
+
+impl From<String> for SwitchError {
+    fn from(message: String) -> Self {
+        Self {
+            code: SwitchCode::SwitchFailed,
+            message,
+        }
+    }
+}
+
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RestartResult {
     succeeded: bool,
     warning: Option<String>,
+    code: Option<SwitchCode>,
 }
 
 #[tauri::command]
@@ -151,17 +236,27 @@ async fn restart_codex(
 ) -> Result<RestartResult, String> {
     let _guard = operation_state.gate.write().await;
     compatibility::writable(&runtime::codex_home()?)?;
-    let result = perform_restart(force).await;
+    let closed = match operation_state
+        .close_desktop(codex_desktop::Action::Restart, force)
+        .await
+    {
+        Ok(closed) => closed,
+        Err(error) => {
+            return Ok(RestartResult {
+                succeeded: false,
+                warning: Some(error.message),
+                code: Some(error.code),
+            });
+        }
+    };
+    let result = tokio::task::spawn_blocking(move || codex_desktop::launch(closed))
+        .await
+        .map_err(|_| "Codex 重启任务异常，请重试启动".to_string())?;
     Ok(RestartResult {
         succeeded: result.is_ok(),
         warning: result.err(),
+        code: None,
     })
-}
-
-async fn perform_restart(force: bool) -> Result<codex_desktop::RestartOutcome, String> {
-    tokio::task::spawn_blocking(move || codex_desktop::restart(force))
-        .await
-        .map_err(|_| "Codex 重启任务异常，请重试启动".to_string())?
 }
 
 #[derive(serde::Serialize)]
@@ -702,7 +797,7 @@ async fn switch_saved_account(
     restart_codex: bool,
     force: bool,
     offline: bool,
-) -> Result<SwitchOutcome, String> {
+) -> Result<SwitchOutcome, SwitchError> {
     let _guard = operation_state.gate.write().await;
     let runtime = discover_runtime().await?;
     let data_dir = app
@@ -710,55 +805,83 @@ async fn switch_saved_account(
         .app_data_dir()
         .map_err(|error| error.to_string())?;
     compatibility::writable(&runtime.codex_home)?;
-    recovery::ensure_no_pending(&data_dir)?;
+    if recovery::has_journal(&data_dir)? {
+        return Err(SwitchError {
+            code: SwitchCode::RecoveryRequired,
+            message: "上次认证更新尚未完成，请先检查并恢复。".into(),
+        });
+    }
     let expected = vault::read_optional_auth(&runtime.codex_home)?;
     let account = vault::find_account(&data_dir, &account_id)?;
+    let isolated = account.runtime_home(&data_dir);
     if expected
         .as_deref()
         .and_then(|b| vault::auth_identity(b).ok())
         .as_deref()
         == Some(&account_id)
     {
-        return Err("此账号已是当前登录，请刷新列表".into());
+        return Err("此账号已是当前登录，请刷新列表".to_string().into());
     }
     // Verify the target in isolation *before* asking a live desktop to close.
-    if offline {
-        vault::verify_saved_target(&data_dir, &account_id)?;
-    } else if query_isolated(&runtime, &data_dir, &account_id, false)
-        .await?
-        .account_id
-        != account_id
-    {
-        return Err("目标身份不一致，切换已取消".into());
+    let verify = if offline {
+        vault::verify_saved_target(&data_dir, &account_id)
+    } else {
+        query_isolated(&runtime, &data_dir, &account_id, false)
+            .await
+            .and_then(|snapshot| {
+                if snapshot.account_id == account_id {
+                    Ok(())
+                } else {
+                    Err("目标身份不一致，切换已取消".into())
+                }
+            })
+    };
+    if let Err(error) = verify {
+        return Err(SwitchError::account(error, &data_dir, &isolated));
     }
     if vault::read_optional_auth(&runtime.codex_home)? != expected {
-        return Err("验证期间登录已变化，请刷新后重试".into());
+        return Err("验证期间登录已变化，请刷新后重试".to_string().into());
     }
     let closed = if restart_codex {
         Some(
-            tokio::task::spawn_blocking(move || codex_desktop::close(force))
-                .await
-                .map_err(|_| "无法确认桌面端退出")??,
+            operation_state
+                .close_desktop(
+                    codex_desktop::Action::Switch {
+                        account_id: account_id.clone(),
+                        offline,
+                    },
+                    force,
+                )
+                .await?,
         )
     } else {
         None
     };
     let home = runtime.codex_home;
+    let commit_dir = data_dir.clone();
     let result = tokio::task::spawn_blocking(move || {
         if restart_codex {
-            codex_desktop::ensure_stopped()?;
+            codex_desktop::ensure_stopped().map_err(SwitchError::desktop)?;
         }
-        vault::checked_switch(&data_dir, &account_id, &home, expected)
+        vault::checked_switch(&commit_dir, &account_id, &home, expected)
+            .map_err(|error| SwitchError::account(error, &commit_dir, &isolated))
     })
     .await
-    .map_err(|_| "切换任务中断，请检查并恢复")?;
-    if let Err(error) = result {
-        if let Some(closed) = closed
+    .unwrap_or_else(|_| {
+        Err(SwitchError::account(
+            "切换操作中断，请检查当前登录状态。".into(),
+            &data_dir,
+            &account.runtime_home(&data_dir),
+        ))
+    });
+    if let Err(mut error) = result {
+        if error.code != SwitchCode::DesktopExit
+            && let Some(closed) = closed
             && closed.was_running()
         {
             let reopened = tokio::task::spawn_blocking(move || codex_desktop::launch(closed)).await;
             if !matches!(reopened, Ok(Ok(_))) {
-                return Err(format!("{error}。桌面端未重新打开，请手动启动。"));
+                error.message.push_str("。桌面端未重新打开，请手动启动。");
             }
         }
         return Err(error);
@@ -1044,6 +1167,43 @@ pub fn run() {
 #[cfg(test)]
 mod query_error_tests {
     use super::*;
+
+    #[test]
+    fn switch_errors_route_desktop_failures_separately_from_actual_leftovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let isolated = dir.path().join("runtime").join("fixture");
+        std::fs::create_dir_all(&isolated).unwrap();
+        let classify = || SwitchError::account("fixture".into(), dir.path(), &isolated);
+        assert_eq!(classify().code, SwitchCode::SwitchFailed);
+        std::fs::write(isolated.join("auth.json.lock"), []).unwrap();
+        std::fs::write(isolated.join(".auth-not-temp"), []).unwrap();
+        assert_eq!(classify().code, SwitchCode::SwitchFailed);
+        for file in ["hub-child.json", "auth.json", ".auth-a1B2c3"] {
+            let path = isolated.join(file);
+            std::fs::write(&path, []).unwrap();
+            assert_eq!(
+                serde_json::to_value(classify()).unwrap()["code"],
+                "recovery_required"
+            );
+            std::fs::remove_file(path).unwrap();
+        }
+        std::fs::write(dir.path().join("switch-transaction.dpapi"), []).unwrap();
+        assert_eq!(classify().code, SwitchCode::RecoveryRequired);
+        let pid = SwitchError::from(codex_desktop::ExitError::Failed("PID 123".into()));
+        assert_eq!(serde_json::to_value(pid).unwrap()["code"], "desktop_exit");
+        let busy = SwitchError::from(codex_desktop::ExitError::Busy);
+        assert_eq!(serde_json::to_value(busy).unwrap()["code"], "desktop_busy");
+        let unknown = SwitchError::from(codex_desktop::ExitError::Unavailable("fixture".into()));
+        assert_eq!(
+            serde_json::to_value(unknown).unwrap()["code"],
+            "desktop_unavailable"
+        );
+        let timeout = SwitchError::from(codex_desktop::ExitError::TimedOut);
+        assert_eq!(
+            serde_json::to_value(timeout).unwrap()["code"],
+            "desktop_exit_timeout"
+        );
+    }
 
     #[test]
     fn simultaneous_queries_cannot_share_one_account() {

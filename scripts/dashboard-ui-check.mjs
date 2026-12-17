@@ -38,9 +38,17 @@ import { state, accounts, snapshot, login } from 'virtual:hub-fixtures';
 export async function invoke(command, args = {}) {
   const scenario = new URLSearchParams(location.search).get('scenario');
   switch (command) {
-    case 'recovery_status': return { messages: scenario === 'startup-recovery' ? ['恢复记录暂时无法处理，请重试恢复'] : [], needsAttention: scenario === 'startup-recovery', restartSuggested: false };
+    case 'recovery_status': return { messages: scenario === 'startup-recovery' ? ['恢复记录暂时无法处理，请重试恢复'] : [], needsAttention: scenario === 'startup-recovery', restartSuggested: scenario === 'restart-needed' };
     case 'retry_recovery': state.recoveryCalls++; return { messages: ['已从加密恢复记录还原上次有效登录。'], needsAttention: false, restartSuggested: true };
-    case 'restart_codex': state.restartCalls++; return { succeeded: true, warning: null };
+    case 'restart_codex':
+      state.restartCalls++;
+      state.restartForce = args.force;
+      if (state.exitFailure)
+        return { succeeded: false, code: state.exitFailure.code, warning: state.exitFailure.message };
+      if ((scenario === 'startup-recovery' || scenario === 'restart-failure') && state.restartCalls === 1)
+        return { succeeded: false, code: 'desktop_exit_timeout', warning: 'Codex 桌面端尚未退出' };
+      if (scenario === 'restart-failure') await new Promise(resolve => { state.releaseExit = resolve; });
+      return { succeeded: true, code: null, warning: null };
     case 'cancel_login':
       if (args.requestId !== state.loginRequest || scenario === 'saving-login') return false;
       setTimeout(() => state.rejectLogin('登录已取消'), 30);
@@ -90,14 +98,28 @@ export async function invoke(command, args = {}) {
       return { account: accounts.find(a => a.id === args.accountId), currentAuthUpdated: args.accountId === state.active };
     case 'switch_saved_account':
       state.switchCalls++;
-      if (scenario === 'close-timeout' && !args.force) throw '退出超时：请确认';
       state.force = args.force; state.offline = args.offline;
+      if (state.exitFailure) throw state.exitFailure;
+      if ((scenario === 'close-timeout' && !args.force) || (scenario === 'retry-exit' && state.switchCalls === 1))
+        throw { code: 'desktop_exit_timeout', message: 'Codex 桌面端尚未退出' };
+      if (scenario === 'retry-exit') await new Promise(resolve => { state.releaseExit = resolve; });
+      if (scenario === 'desktop-pid') {
+        if (!args.force) throw '退出超时：Codex 仍在运行';
+        throw { code: 'desktop_exit', message: '无法核验 Codex 桌面进程 PID 4321，已取消切换' };
+      }
+      if (scenario === 'switch-recovery')
+        throw { code: 'recovery_required', message: '上次认证更新未完成' };
       state.active = args.accountId; state.failure = null;
-      return { account: accounts.find(a => a.id === args.accountId), restartRequested: args.restartCodex, restartSucceeded: false, codexWasRunning: false, processesClosed: 0, restartWarning: scenario === 'restart-failure' ? '未检测到 Codex 启动' : null };
+      return {
+        account: accounts.find(a => a.id === args.accountId),
+        restartRequested: args.restartCodex, restartSucceeded: args.restartCodex && scenario !== 'restart-failure',
+        codexWasRunning: args.restartCodex, processesClosed: args.restartCodex ? 2 : 0,
+        restartWarning: scenario === 'restart-failure' ? '未检测到 Codex 启动' : null,
+      };
     case 'update_tray_current_account': state.tray=args; return;
     case 'notify_quota': state.notifications.push(args.kind); return;
     case 'open_release_page': state.opened=true; return;
-    case 'diagnose_environment': return {version:'1.0.0',cli:'fixture',source:'桌面安装包',login:true,handshake:true,desktop:true,mode:'file',reason:null,pending:0,concurrency:3};
+    case 'diagnose_environment': return {version:'1.0.2',cli:'fixture',source:'桌面安装包',login:true,handshake:true,desktop:true,mode:'file',reason:null,pending:0,concurrency:3};
     default: throw new Error('Unexpected test command: ' + command);
   }
 }
@@ -444,11 +466,77 @@ try {
       await page.getByRole("button", { name: "重新启动 Codex", exact: true }).isVisible(),
       "恢复成功提示自动消失，待重启入口仍保留",
     );
+    await page.getByRole("button", { name: "重新启动 Codex", exact: true }).click();
+    await page.getByRole("button", { name: "确认重启", exact: true }).click();
+    const forceRestart = page.getByRole("button", { name: "强制关闭并重启" });
+    await forceRestart.waitFor();
+    check(
+      await page.evaluate(() => {
+        const { restartCalls, restartForce } = window.__hubTest.state;
+        return restartCalls === 1 && !restartForce && document.activeElement?.textContent === "取消";
+      }),
+      "单独重启按错误码识别退出超时，默认聚焦取消",
+    );
+    await forceRestart.click();
+    await page.getByRole("dialog").waitFor({ state: "hidden" });
+    check(
+      await page.evaluate(() => {
+        const { restartCalls, restartForce, switchCalls } = window.__hubTest.state;
+        return restartCalls === 2 && restartForce && switchCalls === 0;
+      }),
+      "确认强制重启不触发账号切换",
+    );
 
-    await page.goto(`${base}/?scenario=restart-failure`);
+    const dialog = page.getByRole("dialog");
+    const retryExit = async (action) => {
+      const retry = dialog.getByRole("button", { name: "重试正常退出" });
+      await retry.waitFor();
+      check(
+        await dialog.evaluate((panel) => {
+          const { left, right, top, bottom } = panel.getBoundingClientRect();
+          const buttons = [...panel.querySelectorAll("button")];
+          return (
+            left >= 0 && right <= innerWidth && top >= 0 && bottom <= innerHeight &&
+            panel.scrollWidth <= panel.clientWidth &&
+            buttons.every((button) => button.scrollWidth <= button.clientWidth)
+          );
+        }),
+        `最小窗口下${action}的退出超时对话框无溢出`,
+      );
+      await retry.click();
+      await dialog.getByRole("button", { name: "正在重试…" }).waitFor();
+      check((await dialog.locator("button:disabled").count()) === 3, `${action}重试期间禁用其他操作`);
+      await page.evaluate(() => window.__hubTest.state.releaseExit());
+    };
+    const confirmSwitch = dialog.getByRole("button", { name: "切换并重启", exact: true });
+    const openSwitch = async (scenario) => {
+      await page.goto(`${base}/?scenario=${scenario}`);
+      await settled();
+      await row("测试账号 B").getByRole("button", { name: "切换并重启", exact: true }).click();
+    };
+    await openSwitch("normal");
+    const initialPrompt = await dialog.innerText();
+    check(
+      initialPrompt.includes("保存工作") &&
+        initialPrompt.includes("前台") &&
+        !initialPrompt.includes("任务") &&
+        (await page.evaluate(() => window.__hubTest.state.switchCalls === 0)),
+      "切换前只提醒保存工作，不声称正在执行任务",
+    );
+    await confirmSwitch.click();
+    await page.locator(".restart-status").filter({ hasText: "已检测到 Codex 启动" }).waitFor();
     await settled();
-    await row("测试账号 B").getByRole("button", { name: "切换并重启", exact: true }).click();
-    await page.getByRole("dialog").getByRole("button", { name: "切换并重启", exact: true }).click();
+    check(
+      !(await dialog.isVisible()) &&
+        (await page.evaluate(() => {
+          const { state, b } = window.__hubTest;
+          return state.active === b && state.switchCalls === 1 && !state.force && !state.recoveryCalls;
+        })),
+      "桌面端正常退出时一次确认即可完成切换并重启",
+    );
+
+    await openSwitch("restart-failure");
+    await confirmSwitch.click();
     await page.waitForFunction(() =>
       document.querySelector(".restart-status")?.textContent.includes("重启未完成"),
     );
@@ -468,20 +556,83 @@ try {
       (await page.locator(".restart-status").innerText()).includes("重启未完成"),
       "重启失败及重试入口持续保留",
     );
+    await page.setViewportSize({ width: 760, height: 600 });
     await page.getByRole("button", { name: "重新启动 Codex", exact: true }).click();
     check(await page.evaluate(() => window.__hubTest.state.restartCalls === 0), "单独重启在确认前不执行");
     await page.getByRole("button", { name: "确认重启", exact: true }).click();
+    await retryExit("单独重启");
     await page.waitForFunction(() =>
       document.querySelector(".restart-status")?.textContent.includes("已检测到 Codex 启动"),
     );
     check(
-      await page.evaluate(
-        () => window.__hubTest.state.switchCalls === 1 && window.__hubTest.state.restartCalls === 1,
-      ),
-      "重试重启不重复切换账号",
+      await page.evaluate(() => {
+        const { switchCalls, restartCalls, restartForce } = window.__hubTest.state;
+        return switchCalls === 1 && restartCalls === 2 && restartForce === false;
+      }),
+      "单独重启可重试正常退出，不强关也不重复切换账号",
     );
     await page.waitForFunction(() => !document.querySelector(".restart-status"));
     check(true, "重启成功提示自动消失");
+
+    await openSwitch("retry-exit");
+    await dialog.getByRole("checkbox").check();
+    await confirmSwitch.click();
+    await retryExit("切换账号");
+    await page.locator(".restart-status").filter({ hasText: "已检测到 Codex 启动" }).waitFor();
+    check(
+      await page.evaluate(() => {
+        const { state, b } = window.__hubTest;
+        return state.active === b && state.switchCalls === 2 && state.force === false && state.offline;
+      }),
+      "从托盘退出后可重试正常切换，保留目标及离线选择且不强关",
+    );
+
+    for (const [code, title, message] of [
+      ["desktop_busy", "Codex 仍有活动会话", "请等待当前会话结束。"],
+      ["desktop_unavailable", "暂时无法退出 Codex", "无法确认桌面端状态。"],
+    ]) {
+      for (const switching of [true, false]) {
+        const action = switching ? "切换账号" : "单独重启";
+        if (switching) {
+          await openSwitch("normal");
+          await dialog.getByRole("checkbox").check();
+        } else {
+          await page.goto(`${base}/?scenario=restart-needed`);
+          await settled();
+          await page.getByRole("button", { name: "重新启动 Codex", exact: true }).click();
+        }
+        await page.evaluate((error) => { window.__hubTest.state.exitFailure = error; }, { code, message });
+        await dialog.getByRole("button", { name: switching ? "切换并重启" : "确认重启", exact: true }).click();
+        await dialog.getByRole("heading", { name: title, exact: true }).waitFor();
+        const actions = await dialog.getByRole("button").allTextContents();
+        check(
+          (await dialog.innerText()).includes(message) &&
+            actions.length === 2 && actions.includes("取消") && actions.includes("重试正常退出") &&
+            !(await page.getByRole("button", { name: /强制关闭|检查并恢复|重试恢复/ }).count()) &&
+            (await page.evaluate(() => {
+              const { a, state } = window.__hubTest;
+              return state.active === a && !state.force && !state.restartForce &&
+                !state.recoveryCalls && document.activeElement?.textContent === "取消";
+            })),
+          `${action}遇到“${title}”时仅允许取消和正常重试`,
+        );
+        await page.evaluate(() => { window.__hubTest.state.exitFailure = null; });
+        await dialog.getByRole("button", { name: "重试正常退出" }).click();
+        await page.locator(".restart-status").filter({ hasText: "已检测到 Codex 启动" }).waitFor();
+        check(
+          await page.evaluate((switching) => {
+            const { a, b, state } = window.__hubTest;
+            if (state.recoveryCalls) return false;
+            return switching
+              ? state.active === b && state.switchCalls === 2 && !state.restartCalls && state.force === false && state.offline
+              : state.active === a && !state.switchCalls && state.restartCalls === 2 && state.restartForce === false;
+          }, switching),
+          `${action}在“${title}”解除后重试成功，不强制关闭或恢复`,
+        );
+      }
+    }
+    await page.setViewportSize({ width: 1120, height: 760 });
+
     await page.goto(`${base}/?scenario=readonly`);
     await page.getByRole("alert").filter({ hasText: "keyring" }).waitFor();
     check(await page.getByRole("button", { name: "添加账号" }).isDisabled(), "其他认证存储下禁止写入");
@@ -497,23 +648,65 @@ try {
       "旧账号身份不明时禁止切换",
     );
 
-    await page.goto(`${base}/?scenario=close-timeout`);
-    await settled();
-    await row("测试账号 B").getByRole("button", { name: "切换并重启" }).click();
-    await page.getByRole("dialog").getByRole("checkbox").check();
-    await page.getByRole("dialog").getByRole("button", { name: "切换并重启" }).click();
-    await page.getByRole("button", { name: "强制关闭并切换" }).waitFor();
+    await openSwitch("close-timeout");
+    await confirmSwitch.click();
+    const forceSwitch = dialog.getByRole("button", { name: "强制关闭并切换" });
+    await forceSwitch.waitFor();
+    const timeoutPrompt = await dialog.innerText();
     check(
-      await page.evaluate(
-        () => window.__hubTest.state.active === window.__hubTest.a && window.__hubTest.state.switchCalls === 1,
-      ),
-      "正常退出超时不会自动强制关闭",
+      timeoutPrompt.includes("托盘") && timeoutPrompt.includes("未保存") && !timeoutPrompt.includes("任务"),
+      "桌面端未退出时提示从托盘退出及强关风险，不推断任务状态",
     );
-    await page.getByRole("button", { name: "强制关闭并切换" }).click();
+    await page.keyboard.press("Enter");
+    await dialog.waitFor({ state: "hidden" });
+    check(
+      await page.evaluate(() => {
+        const { state, a } = window.__hubTest;
+        return state.active === a && state.switchCalls === 1 && !state.force && !state.recoveryCalls;
+      }),
+      "正常退出超时默认回车取消，保留账号且不自动强关或恢复",
+    );
+    await row("测试账号 B").getByRole("button", { name: "切换并重启" }).click();
+    await dialog.getByRole("checkbox").check();
+    await confirmSwitch.click();
+    await forceSwitch.click();
     await page.waitForFunction(() => window.__hubTest.state.active === window.__hubTest.b);
     check(
-      await page.evaluate(() => window.__hubTest.state.force && window.__hubTest.state.offline),
+      await page.evaluate(() => {
+        const { switchCalls, force, offline } = window.__hubTest.state;
+        return switchCalls === 3 && force && offline;
+      }),
       "二次明确确认后才发送强制关闭，保留离线选择",
+    );
+
+    const recover = page.getByRole("button", { name: "检查并恢复", exact: true });
+    await openSwitch("desktop-pid");
+    await confirmSwitch.click();
+    await forceSwitch.click();
+    const pidNotice = page.locator(".notice-bar.error").filter({ hasText: "PID 4321" });
+    await pidNotice.waitFor();
+    check((await recover.count()) === 0, "桌面进程 PID 报错不引导执行认证恢复");
+    await pidNotice.getByRole("button", { name: "关闭提示" }).click();
+    check(
+      !(await pidNotice.isVisible()) &&
+        (await page.evaluate(() => {
+          const { state, a } = window.__hubTest;
+          return state.active === a && state.switchCalls === 2 && !state.recoveryCalls;
+        })),
+      "关闭错误提示不继续切换且不恢复",
+    );
+    await openSwitch("switch-recovery");
+    await confirmSwitch.click();
+    await recover.click();
+    await page.locator(".recovery-status").waitFor();
+    await settled();
+    check(
+      (await page.getByRole("button", { name: /检查并恢复|重试恢复/ }).count()) === 0 &&
+        (await page.evaluate(() => {
+          const { state, a } = window.__hubTest;
+          return state.active === a && state.recoveryCalls === 1 && state.switchCalls === 1 && !state.restartCalls;
+        })),
+      "明确需要恢复时提供入口，恢复后不自动重试切换或重启",
     );
   }
   await page.goto(`${base}/?scenario=groups`);

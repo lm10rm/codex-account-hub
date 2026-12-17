@@ -45,7 +45,7 @@ impl SavedAccount {
         self.vault_key.as_deref().unwrap_or(&self.id)
     }
 
-    fn runtime_home(&self, dir: &Path) -> PathBuf {
+    pub(crate) fn runtime_home(&self, dir: &Path) -> PathBuf {
         dir.join("runtime").join(self.storage_id())
     }
 }

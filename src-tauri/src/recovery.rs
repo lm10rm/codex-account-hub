@@ -72,12 +72,38 @@ pub fn begin(
 }
 
 pub fn ensure_no_pending(data_dir: &Path) -> Result<(), String> {
-    let path = data_dir.join(JOURNAL);
-    checked_path(&path)?;
-    if path.exists() {
+    if has_journal(data_dir)? {
         return Err("有未完成的认证恢复记录，请先点击“检查并恢复”或“重试恢复”".into());
     }
     Ok(())
+}
+
+pub fn has_journal(data_dir: &Path) -> Result<bool, String> {
+    let path = data_dir.join(JOURNAL);
+    checked_path(&path)?;
+    path.try_exists()
+        .map_err(|_| "无法确认是否有待恢复的认证记录".into())
+}
+
+// Only inspect the target's idle sandbox under the exclusive operation lock.
+// A network error after successful cleanup must not offer credential recovery.
+pub fn has_isolated_leftovers(home: &Path) -> bool {
+    checked_path(home).is_ok()
+        && fs::read_dir(home).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    return false;
+                };
+                matches!(
+                    name,
+                    "hub-child.json"
+                        | "auth.json"
+                        | ".auth.json.tmp"
+                        | ".auth.json.codex-account-hub.tmp"
+                ) || is_auth_temp(name)
+            })
+        })
 }
 
 pub fn finish(data_dir: &Path) -> Result<(), String> {
@@ -229,6 +255,11 @@ fn recover_transaction(data_dir: &Path, home: &str, report: &mut Report) -> Resu
     finish(data_dir)
 }
 
+fn is_auth_temp(name: &str) -> bool {
+    name.strip_prefix(".auth-")
+        .is_some_and(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
 // Only known Codex tempfile names inside this app's verified, idle sandbox directories.
 // Never enumerate or remove .auth-* in the user's main Home.
 pub fn cleanup_codex_temps(home: &Path) -> Result<usize, String> {
@@ -237,10 +268,7 @@ pub fn cleanup_codex_temps(home: &Path) -> Result<usize, String> {
     for entry in fs::read_dir(home).map_err(|_| "无法检查隔离目录")? {
         let entry = entry.map_err(|_| "无法检查临时认证文件")?;
         let name = entry.file_name();
-        let Some(suffix) = name.to_str().and_then(|s| s.strip_prefix(".auth-")) else {
-            continue;
-        };
-        if suffix.len() != 6 || !suffix.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        if !name.to_str().is_some_and(is_auth_temp) {
             continue;
         }
         checked_path(&entry.path())?;

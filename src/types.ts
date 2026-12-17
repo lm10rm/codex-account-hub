@@ -80,9 +80,17 @@ export interface RecoveryReport {
   restartSuggested: boolean;
 }
 
+type DesktopExitCode = "desktop_busy" | "desktop_unavailable" | "desktop_exit_timeout" | "desktop_exit";
+
+export interface AccountError {
+  message: string;
+  code?: DesktopExitCode | "recovery_required" | "switch_failed";
+}
+
 export interface RestartResult {
   succeeded: boolean;
   warning: string | null;
+  code?: DesktopExitCode | null;
 }
 
 export interface LoginProgress {

@@ -8,6 +8,14 @@ pub struct Identity {
     pub(crate) image: String,
 }
 
+impl Identity {
+    pub(crate) fn started_ms(&self) -> Option<i64> {
+        // FILETIME counts 100 ns intervals since 1601. The desktop DB uses Unix ms.
+        let ticks = self.created.checked_sub(116_444_736_000_000_000)?;
+        Some((ticks / 10_000) as i64)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Record {
     pub version: u32,
@@ -25,33 +33,69 @@ mod win {
     use windows_sys::Win32::System::JobObjects::*;
     use windows_sys::Win32::System::Threading::*;
 
+    // Keep Win32 errors independent of the caller. Only a recorded CLI child can
+    // be handled by recovery. A desktop process requires the user to quit Codex.
+    #[derive(Clone, Copy, Debug)]
+    enum ProcessError {
+        Open(u32),
+        Wait(u32),
+        CreationTime(u32),
+        Image(u32),
+        Terminate(u32),
+        ExitTimeout,
+    }
+
+    impl ProcessError {
+        fn describe(self, kind: &str, pid: u32) -> String {
+            let subject = format!("{kind} PID {pid}");
+            let (message, code) = match self {
+                Self::Open(code) => (format!("无法检查{subject}"), code),
+                Self::Wait(code) => (format!("无法确认{subject} 的退出状态"), code),
+                Self::CreationTime(code) => (format!("无法读取{subject} 的创建时间"), code),
+                Self::Image(code) => (format!("无法核验{subject} 的程序路径"), code),
+                Self::Terminate(code) => (format!("无法结束{subject}"), code),
+                Self::ExitTimeout => return format!("{subject} 尚未退出"),
+            };
+            format!("{message}（Windows {code}）")
+        }
+
+        fn recovery(self, pid: u32) -> String {
+            format!("{}，请重试恢复", self.describe("遗留子进程", pid))
+        }
+
+        fn desktop(self, pid: u32) -> String {
+            format!(
+                "{}，请手动退出 Codex 后重试",
+                self.describe("Codex 桌面进程", pid)
+            )
+        }
+    }
+
     // Store the value rather than a raw pointer so the owning handle may cross async awaits.
     pub struct Handle(isize);
     impl Handle {
         fn raw(&self) -> HANDLE {
             self.0 as HANDLE
         }
-        fn open(pid: u32, access: u32) -> Result<Option<Self>, String> {
+        fn open(pid: u32, access: u32) -> Result<Option<Self>, ProcessError> {
             let raw = unsafe { OpenProcess(access, 0, pid) };
             if raw.is_null() {
                 let error = unsafe { GetLastError() };
                 if error == ERROR_INVALID_PARAMETER {
                     return Ok(None);
                 }
-                return Err(format!(
-                    "无法检查子进程 PID {pid}（Windows {error}），请重试恢复"
-                ));
+                return Err(ProcessError::Open(error));
             }
             Ok(Some(Self(raw as isize)))
         }
-        fn running(&self) -> Result<bool, String> {
-            match unsafe { WaitForSingleObject(self.raw(), 0) } {
+        fn running(&self, wait_ms: u32) -> Result<bool, ProcessError> {
+            match unsafe { WaitForSingleObject(self.raw(), wait_ms) } {
                 WAIT_OBJECT_0 => Ok(false),
                 WAIT_TIMEOUT => Ok(true),
-                _ => Err("无法确认子进程退出状态，请重试恢复".into()),
+                _ => Err(ProcessError::Wait(unsafe { GetLastError() })),
             }
         }
-        fn identity(&self, pid: u32) -> Result<Identity, String> {
+        fn identity(&self, pid: u32) -> Result<Identity, ProcessError> {
             let mut created = FILETIME::default();
             let mut exit = FILETIME::default();
             let mut kernel = FILETIME::default();
@@ -60,7 +104,7 @@ mod win {
                 GetProcessTimes(self.raw(), &mut created, &mut exit, &mut kernel, &mut user)
             } == 0
             {
-                return Err(format!("无法读取子进程 PID {pid} 的创建时间"));
+                return Err(ProcessError::CreationTime(unsafe { GetLastError() }));
             }
             let mut image = vec![0u16; 32768];
             let mut length = image.len() as u32;
@@ -73,7 +117,7 @@ mod win {
                 )
             } == 0
             {
-                return Err(format!("无法核验子进程 PID {pid} 的程序路径"));
+                return Err(ProcessError::Image(unsafe { GetLastError() }));
             }
             Ok(Identity {
                 pid,
@@ -81,6 +125,19 @@ mod win {
                     | u64::from(created.dwLowDateTime),
                 image: String::from_utf16_lossy(&image[..length as usize]),
             })
+        }
+
+        fn live_identity(&self, pid: u32) -> Result<Option<Identity>, ProcessError> {
+            if !self.running(0)? {
+                return Ok(None);
+            }
+            let identity = self.identity(pid);
+            // The executable path may become unavailable during shutdown. Only
+            // discard an error when the same process handle confirms its exit.
+            if !self.running(0)? {
+                return Ok(None);
+            }
+            identity.map(Some)
         }
     }
     impl Drop for Handle {
@@ -90,25 +147,49 @@ mod win {
     }
 
     pub fn capture(pid: u32) -> Result<Identity, String> {
-        Handle::open(pid, PROCESS_QUERY_LIMITED_INFORMATION)?
+        Handle::open(pid, PROCESS_QUERY_LIMITED_INFORMATION)
+            .map_err(|e| e.describe("子进程", pid))?
             .ok_or("子进程已退出")?
             .identity(pid)
+            .map_err(|e| e.describe("子进程", pid))
+    }
+
+    const INSPECT: u32 = PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZATION_SYNCHRONIZE;
+
+    fn inspect(pid: u32) -> Result<Option<Identity>, ProcessError> {
+        match Handle::open(pid, INSPECT)? {
+            Some(handle) => handle.live_identity(pid),
+            None => Ok(None),
+        }
+    }
+
+    fn recheck_desktop(pid: u32) -> Result<Option<Identity>, ProcessError> {
+        // Other desktop processes can exit as the main process shuts down.
+        // Re-open once without requesting termination rights.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        inspect(pid)
+    }
+
+    pub fn capture_desktop(pid: u32) -> Result<Option<Identity>, String> {
+        inspect(pid)
+            .or_else(|_| recheck_desktop(pid))
+            .map_err(|e| e.desktop(pid))
+    }
+
+    pub fn desktop_running(identity: &Identity) -> Result<bool, String> {
+        Ok(capture_desktop(identity.pid)?.as_ref() == Some(identity))
     }
 
     pub fn running(identity: &Identity) -> Result<bool, String> {
-        let Some(handle) = Handle::open(
-            identity.pid,
-            PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZATION_SYNCHRONIZE,
-        )?
-        else {
-            return Ok(false);
-        };
-        Ok(handle.running()? && handle.identity(identity.pid)? == *identity)
+        Ok(inspect(identity.pid)
+            .map_err(|e| e.recovery(identity.pid))?
+            .as_ref()
+            == Some(identity))
     }
 
     pub fn legacy_running(pid: u32) -> Result<bool, String> {
-        match Handle::open(pid, SYNCHRONIZATION_SYNCHRONIZE)? {
-            Some(handle) => handle.running(),
+        match Handle::open(pid, SYNCHRONIZATION_SYNCHRONIZE).map_err(|e| e.recovery(pid))? {
+            Some(handle) => handle.running(0).map_err(|e| e.recovery(pid)),
             None => Ok(false),
         }
     }
@@ -127,36 +208,45 @@ mod win {
         if record.owner != current_owner && running(&record.owner)? {
             return Err("子进程仍由另一正在运行的管理器使用，请退出另一实例后重试恢复".into());
         }
-        stop_verified(&record.process)
+        stop_verified(&record.process).map_err(|e| e.recovery(record.process.pid))
     }
 
     pub fn stop_confirmed_desktop(identity: &Identity) -> Result<(), String> {
-        stop_verified(identity)
+        stop_verified(identity).or_else(|error| {
+            resolve_desktop_failure(identity, error, recheck_desktop(identity.pid))
+        })
     }
 
-    fn stop_verified(identity: &Identity) -> Result<(), String> {
-        let Some(handle) = Handle::open(
-            identity.pid,
-            PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZATION_SYNCHRONIZE | PROCESS_TERMINATE,
-        )?
-        else {
+    fn resolve_desktop_failure(
+        identity: &Identity,
+        error: ProcessError,
+        recheck: Result<Option<Identity>, ProcessError>,
+    ) -> Result<(), String> {
+        // An intervening exit or PID reuse is harmless. An inaccessible or
+        // still-matching process must block the switch with the original error.
+        match recheck {
+            Ok(now) if now.as_ref() != Some(identity) => Ok(()),
+            _ => Err(error.desktop(identity.pid)),
+        }
+    }
+
+    fn stop_verified(identity: &Identity) -> Result<(), ProcessError> {
+        let Some(handle) = Handle::open(identity.pid, INSPECT | PROCESS_TERMINATE)? else {
             return Ok(());
         };
         // Check through the same handle used to terminate, avoiding PID reuse between checks.
-        if !handle.running()? || handle.identity(identity.pid)? != *identity {
+        if handle.live_identity(identity.pid)?.as_ref() != Some(identity) {
             return Ok(());
         }
-        if unsafe { TerminateProcess(handle.raw(), 1) } == 0 && handle.running()? {
-            return Err(format!(
-                "无法结束遗留子进程 PID {}，请重试恢复",
-                identity.pid
-            ));
+        if unsafe { TerminateProcess(handle.raw(), 1) } == 0 {
+            let error = ProcessError::Terminate(unsafe { GetLastError() });
+            if handle.running(200)? {
+                return Err(error);
+            }
+            return Ok(());
         }
-        if unsafe { WaitForSingleObject(handle.raw(), 3000) } != WAIT_OBJECT_0 {
-            return Err(format!(
-                "遗留子进程 PID {} 尚未退出，请重试恢复",
-                identity.pid
-            ));
+        if handle.running(3000)? {
+            return Err(ProcessError::ExitTimeout);
         }
         Ok(())
     }
@@ -187,8 +277,9 @@ mod win {
             {
                 return Err("无法设置子进程退出回收策略".into());
             }
-            let process =
-                Handle::open(pid, PROCESS_SET_QUOTA | PROCESS_TERMINATE)?.ok_or("子进程已退出")?;
+            let process = Handle::open(pid, PROCESS_SET_QUOTA | PROCESS_TERMINATE)
+                .map_err(|e| e.describe("子进程", pid))?
+                .ok_or("子进程已退出")?;
             if unsafe { AssignProcessToJobObject(handle.raw(), process.raw()) } == 0 {
                 return Err(format!(
                     "无法托管子进程（Windows {}），已取消本次操作",
@@ -196,6 +287,50 @@ mod win {
                 ));
             }
             Ok(Self { _handle: handle })
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn desktop_errors_do_not_suggest_child_recovery() {
+            for error in [
+                ProcessError::Open(5),
+                ProcessError::Wait(6),
+                ProcessError::CreationTime(5),
+                ProcessError::Image(5),
+                ProcessError::Terminate(5),
+                ProcessError::ExitTimeout,
+            ] {
+                let message = error.desktop(123);
+                assert!(message.contains("Codex 桌面进程 PID 123"));
+                assert!(message.contains("手动退出"));
+                assert!(!message.contains("子进程") && !message.contains("恢复"));
+                assert!(error.recovery(123).contains("重试恢复"));
+            }
+        }
+
+        #[test]
+        fn failed_termination_requires_positive_evidence_of_exit_or_pid_reuse() {
+            let expected = Identity {
+                pid: 123,
+                created: 1,
+                image: "fixture.exe".into(),
+            };
+            let resolve = |observation| {
+                resolve_desktop_failure(&expected, ProcessError::Terminate(5), observation)
+            };
+            assert!(resolve(Ok(None)).is_ok());
+            let mut reused = expected.clone();
+            reused.created += 1;
+            assert!(resolve(Ok(Some(reused))).is_ok());
+            for observation in [Ok(Some(expected.clone())), Err(ProcessError::Open(6))] {
+                let error = resolve(observation).unwrap_err();
+                assert!(error.contains("Windows 5"));
+                assert!(error.contains("无法结束"));
+            }
         }
     }
 }
@@ -220,6 +355,30 @@ mod tests {
             .kill_on_drop(true)
             .spawn()
             .unwrap()
+    }
+
+    #[test]
+    fn desktop_stop_skips_reused_pids_and_already_exited_processes() {
+        tauri::async_runtime::block_on(async {
+            let mut child = sleeper();
+            let identity = capture_desktop(child.id().unwrap()).unwrap().unwrap();
+            assert!(desktop_running(&identity).unwrap());
+
+            let mut wrong_time = identity.clone();
+            wrong_time.created += 1;
+            let mut wrong_path = identity.clone();
+            wrong_path.image.push_str(".different");
+            for stale in [wrong_time, wrong_path] {
+                assert!(!desktop_running(&stale).unwrap());
+                stop_confirmed_desktop(&stale).unwrap();
+                assert!(child.try_wait().unwrap().is_none());
+            }
+
+            stop_confirmed_desktop(&identity).unwrap();
+            assert!(child.try_wait().unwrap().is_some());
+            assert!(!desktop_running(&identity).unwrap());
+            stop_confirmed_desktop(&identity).unwrap();
+        });
     }
 
     #[test]

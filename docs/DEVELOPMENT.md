@@ -45,11 +45,12 @@ npm run check
 cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
-Rust 测试默认跳过三项依赖真实安装环境的检查。以下两项使用空的临时 Codex Home 验证本机 CLI 能力和 App Server 初始化。另一项检查正在运行的桌面进程。
+Rust 测试默认跳过五项依赖真实安装环境的检查。以下两项使用空的临时 Codex Home 验证本机 CLI 能力和 App Server 初始化。其余三项只读检查真实桌面进程、可见主窗口和正在运行的任务。需要 Codex 正在执行一条本地任务且主窗口可见，不会发送按键或执行切换。
 
 ```powershell
 cargo test --manifest-path src-tauri/Cargo.toml --lib installed_cli_capabilities -- --ignored --nocapture
 cargo test --manifest-path src-tauri/Cargo.toml --lib isolated_runtime_handshake -- --ignored --nocapture
+cargo test --manifest-path src-tauri/Cargo.toml --lib codex_desktop:: -- --ignored --nocapture
 ```
 
 v0.8.0 新增旧索引升级与重试、重复添加、同工作区不同用户、重新登录冲突、只读配置、隔离目录清理和条件回滚测试。界面回归覆盖只读提示、待核验账号、退出超时二次确认及离线选择。

@@ -11,6 +11,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
+  AccountError,
   AccountList,
   LoginProgress,
   RecoveryReport,
@@ -26,6 +27,7 @@ import type { AutoRefreshMinutes } from "./dashboard-state";
 
 type LoadState = "idle" | "loading" | "ready" | "error";
 const NOTICE_DURATION_MS = 5_000;
+const EXIT_INSTRUCTIONS = "请先保存工作，并保持账号管理器在前台。";
 type Theme = "light" | "dark";
 type UsageErrorCode =
   | "authentication_required"
@@ -44,8 +46,9 @@ type SavedUsageState = {
   error: UsageError | null;
   cached?: boolean;
 };
+type ExitPrompt = { title: string; message: string; canForce: boolean };
 type DialogState =
-  | { type: "switch"; account: SavedAccount; restartCodex: boolean; force?: boolean; offline?: boolean }
+  | { type: "switch"; account: SavedAccount; restartCodex: boolean; exitPrompt?: ExitPrompt; offline?: boolean }
   | { type: "delete"; account: SavedAccount }
   | { type: "rename"; account: SavedAccount };
 
@@ -67,6 +70,49 @@ function usageError(reason: unknown): UsageError {
 
 function errorText(reason: unknown) {
   return usageError(reason).message;
+}
+
+function accountError(reason: unknown, source: "account" | "switch" = "account"): AccountError {
+  const message = errorText(reason);
+  if (reason && typeof reason === "object" && "code" in reason) {
+    return { message, code: (reason as AccountError).code };
+  }
+  // Only legacy switches used the same PID error for the desktop and the hub's own CLI.
+  const staleChild = source !== "switch" && /遗留子进程 PID \d+.*请重试恢复/.test(message);
+  const needsRecovery = [
+    "检查并恢复",
+    "未完成的认证恢复记录",
+    "恢复记录清理失败",
+    "恢复原认证失败",
+    "无法清理恢复文件",
+    "无法清理临时认证文件",
+    "临时认证已保留",
+    "遗留查询进程仍在运行",
+    "账号索引尚未完成迁移",
+  ].some((hint) => message.includes(hint));
+  return needsRecovery || staleChild ? { message, code: "recovery_required" } : { message };
+}
+
+function desktopExitPrompt(
+  code: AccountError["code"] | null,
+  message: string | null,
+  forced: boolean,
+): ExitPrompt | undefined {
+  if (code === "desktop_busy" || code === "desktop_unavailable") {
+    return {
+      title: code === "desktop_busy" ? "Codex 仍有活动会话" : "暂时无法退出 Codex",
+      message: message || "请检查 Codex 窗口，确认可以退出后再重试。",
+      canForce: false,
+    };
+  }
+  const legacyTimeout = code === undefined && message?.startsWith("退出超时：");
+  if (!forced && (code === "desktop_exit_timeout" || legacyTimeout)) {
+    return {
+      title: "Codex 退出超时",
+      message: "Codex 仍未退出。请查看 Codex 是否在等待确认，也可从系统托盘退出后重试。强制关闭可能导致未保存的内容丢失。",
+      canForce: true,
+    };
+  }
 }
 
 function errorLabel(error: UsageError) {
@@ -100,6 +146,39 @@ function initialTheme(): Theme {
   return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 }
 
+function ExitActions({
+  busy,
+  forceLabel,
+  onCancel,
+  onConfirm,
+}: {
+  busy: boolean;
+  forceLabel?: string;
+  onCancel: () => void;
+  onConfirm: (force: boolean) => void;
+}) {
+  const [forcing, setForcing] = useState(false);
+  const submit = (force: boolean) => {
+    setForcing(force);
+    onConfirm(force);
+  };
+  return (
+    <div className="dialog-actions">
+      <button key={busy ? "busy" : "ready"} className="button ghost" autoFocus disabled={busy} onClick={onCancel}>
+        取消
+      </button>
+      {forceLabel && (
+        <button className="button danger" disabled={busy} onClick={() => submit(true)}>
+          {busy && forcing ? "正在关闭…" : forceLabel}
+        </button>
+      )}
+      <button className="button primary" disabled={busy} onClick={() => submit(false)}>
+        {busy && !forcing ? "正在重试…" : "重试正常退出"}
+      </button>
+    </div>
+  );
+}
+
 function ConfirmDialog({
   dialog,
   renameValue,
@@ -117,13 +196,13 @@ function ConfirmDialog({
   busy: boolean;
   onRenameValue: (value: string) => void;
   onCancel: () => void;
-  onConfirm: () => void;
+  onConfirm: (force: boolean) => void;
 }) {
   const isRename = dialog.type === "rename";
   const isDelete = dialog.type === "delete";
-  const force = dialog.type === "switch" && dialog.force;
-  const title = force
-    ? "Codex 未正常退出，强制关闭？"
+  const exitPrompt = dialog.type === "switch" && dialog.exitPrompt;
+  const title = exitPrompt
+    ? exitPrompt.title
     : isRename
       ? "重命名账号"
       : isDelete
@@ -140,7 +219,9 @@ function ConfirmDialog({
         aria-labelledby="dialog-title"
         onMouseDown={(event) => event.stopPropagation()}
       >
-        <div className={`dialog-icon ${isDelete ? "danger" : ""}`}>{isDelete ? "!" : isRename ? "✎" : "↻"}</div>
+        <div className={`dialog-icon ${isDelete || exitPrompt ? "danger" : ""}`}>
+          {isDelete || exitPrompt ? "!" : isRename ? "✎" : "↻"}
+        </div>
         <h2 id="dialog-title">{title}</h2>
         <span className="identity-hint">
           {dialog.account.email ?? "本机账号"} · {dialog.account.id.slice(-6)}
@@ -154,7 +235,7 @@ function ConfirmDialog({
               value={renameValue}
               onChange={(event) => onRenameValue(event.target.value)}
               onKeyDown={(event) => {
-                if (event.key === "Enter" && renameValue.trim()) onConfirm();
+                if (event.key === "Enter" && renameValue.trim()) onConfirm(false);
               }}
             />
           </label>
@@ -162,17 +243,17 @@ function ConfirmDialog({
           <p>
             {isDelete
               ? "将删除保险库中的账号、分组归属、额度缓存和历史记录，不会注销线上账号。最近 5 份加密切换备份可能仍包含此账号。"
-              : force
-                ? `将中断任务，未保存的内容可能丢失。请先尝试手动退出。确认后将重新核验并切换到 ${dialog.account.label}。`
+              : exitPrompt
+                ? `尚未切换到 ${dialog.account.label}。${exitPrompt.message}`
                 : dialog.restartCodex
-                  ? "先验证目标账号，再请求桌面端正常退出。正在执行的任务可能中断，请先保存工作。退出后才会备份、切换并启动。"
+                  ? `${EXIT_INSTRUCTIONS}验证目标账号后，将请求 Codex 正常退出。退出后才会备份登录、切换账号并重启。`
                   : "应用会替换本机 Codex 登录，但不会关闭当前窗口。稍后需要手动重启 Codex 才能完全生效。"}
           </p>
         )}
         {dialog.type === "switch" && damaged && (
           <p role="alert">主认证文件已损坏。继续将加密备份原文件并替换登录。</p>
         )}
-        {dialog.type === "switch" && !force && (
+        {dialog.type === "switch" && !exitPrompt && (
           <label className="offline-choice">
             <input
               type="checkbox"
@@ -183,19 +264,26 @@ function ConfirmDialog({
             离线切换，仅核对本地身份。无法确认服务器是否仍接受该授权。
           </label>
         )}
-        <div className="dialog-actions">
-          <button className="button ghost" onClick={onCancel} disabled={busy}>
-            取消
-          </button>
-          <button
-            className={`button ${isDelete || force ? "danger" : "primary"}`}
-            onClick={onConfirm}
-            disabled={busy || (isRename && !renameValue.trim())}
-          >
-            {busy
-              ? "处理中…"
-              : force
-                ? "强制关闭并切换"
+        {exitPrompt ? (
+          <ExitActions
+            key={exitPrompt.title}
+            busy={busy}
+            forceLabel={exitPrompt.canForce ? "强制关闭并切换" : undefined}
+            onCancel={onCancel}
+            onConfirm={onConfirm}
+          />
+        ) : (
+          <div className="dialog-actions">
+            <button className="button ghost" onClick={onCancel} disabled={busy}>
+              取消
+            </button>
+            <button
+              className={`button ${isDelete ? "danger" : "primary"}`}
+              onClick={() => onConfirm(false)}
+              disabled={busy || (isRename && !renameValue.trim())}
+            >
+              {busy
+                ? "处理中…"
                 : isDelete
                   ? "确认删除"
                   : isRename
@@ -203,8 +291,9 @@ function ConfirmDialog({
                     : dialog.restartCodex
                       ? "切换并重启"
                       : "确认切换"}
-          </button>
-        </div>
+            </button>
+          </div>
+        )}
       </section>
     </div>
   );
@@ -216,7 +305,8 @@ export default function App() {
   const [theme, setTheme] = useState<Theme>(initialTheme);
   const [access, setAccess] = useState<AccountList["access"] | null>(null);
   const [runtimeError, setRuntimeError] = useState<string | null>(null);
-  const [forceRestart, setForceRestart] = useState(false);
+  const [restartPrompt, setRestartPrompt] = useState<ExitPrompt>();
+  const exitPending = useRef(false);
   const [runtime, setRuntime] = useState<RuntimeInfo | null>(null);
   const [snapshot, setSnapshot] = useState<UsageSnapshot | null>(null);
   const [state, setState] = useState<LoadState>("idle");
@@ -255,7 +345,7 @@ export default function App() {
   const [openMenu, setOpenMenu] = useState<string | null>(null);
   const [dialog, setDialog] = useState<DialogState | null>(null);
   const [renameValue, setRenameValue] = useState("");
-  const [vaultError, setVaultError] = useState<string | null>(null);
+  const [vaultError, setVaultError] = useState<AccountError | null>(null);
   const [vaultNotice, setVaultNotice] = useState<string | null>(null);
   const [loginProgress, setLoginProgress] = useState<LoginProgress | null>(null);
   const [recoveryReport, setRecoveryReport] = useState<RecoveryReport | null>(null);
@@ -315,7 +405,7 @@ export default function App() {
       const cancelled = await invoke<boolean>("cancel_login", { requestId: loginProgress.requestId });
       if (cancelled) setLoginProgress((current) => (current ? { ...current, phase: "cancelling" } : null));
     } catch (reason) {
-      setVaultError(errorText(reason));
+      setVaultError(accountError(reason));
     }
   };
 
@@ -592,7 +682,7 @@ export default function App() {
       setVaultNotice("当前账号已安全保存。");
       await refresh(true);
     } catch (reason) {
-      setVaultError(errorText(reason));
+      setVaultError(accountError(reason));
     } finally {
       setImporting(false);
     }
@@ -609,15 +699,17 @@ export default function App() {
       await refresh(true);
     } catch (reason) {
       if (errorText(reason) === "登录已取消") setVaultNotice("登录已取消，临时认证已清理。");
-      else setVaultError(errorText(reason));
+      else setVaultError(accountError(reason));
     } finally {
       setAddingAccount(false);
     }
   }, [refresh, runLogin, clearFilters]);
 
   const executeSwitch = useCallback(
-    async (request: Extract<DialogState, { type: "switch" }>) => {
-      const { account, restartCodex, offline = false, force = false } = request;
+    async (request: Extract<DialogState, { type: "switch" }>, force: boolean) => {
+      if (exitPending.current || (force && !request.exitPrompt?.canForce)) return;
+      exitPending.current = true;
+      const { account, restartCodex, offline = false } = request;
       setSwitchingAccount(account.id);
       setVaultError(null);
       setVaultNotice(null);
@@ -644,13 +736,16 @@ export default function App() {
         await reconcileAccounts();
         if (!offline) void refresh(true, true);
       } catch (reason) {
-        const message = errorText(reason);
-        if (message.startsWith("退出超时") && restartCodex && !force) setDialog({ ...request, force: true });
-        else {
-          setVaultError(message);
+        const failure = accountError(reason, "switch");
+        const exitPrompt = desktopExitPrompt(failure.code, failure.message, force);
+        if (restartCodex && exitPrompt) {
+          setDialog({ ...request, exitPrompt });
+        } else {
+          setVaultError(failure);
           setDialog(null);
         }
       } finally {
+        exitPending.current = false;
         setSwitchingAccount(null);
       }
     },
@@ -668,7 +763,7 @@ export default function App() {
       );
       setVaultNotice("账号名称已更新。");
     } catch (reason) {
-      setVaultError(errorText(reason));
+      setVaultError(accountError(reason));
     } finally {
       setManagingAccount(null);
     }
@@ -695,7 +790,7 @@ export default function App() {
         await refresh(true);
       } catch (reason) {
         if (errorText(reason) === "登录已取消") setVaultNotice("登录已取消，原账号保持不变。");
-        else setVaultError(errorText(reason));
+        else setVaultError(accountError(reason));
       } finally {
         setManagingAccount(null);
       }
@@ -720,12 +815,15 @@ export default function App() {
     }
   };
 
-  const executeRestart = async () => {
+  const executeRestart = async (force: boolean) => {
+    if (exitPending.current || (force && !restartPrompt?.canForce)) return;
+    exitPending.current = true;
     setRestarting(true);
     try {
-      const result = await invoke<RestartResult>("restart_codex", { force: forceRestart });
-      if (!result.succeeded && result.warning?.startsWith("退出超时") && !forceRestart) {
-        setForceRestart(true);
+      const result = await invoke<RestartResult>("restart_codex", { force });
+      const exitPrompt = desktopExitPrompt(result.code, result.warning, force);
+      if (!result.succeeded && exitPrompt) {
+        setRestartPrompt(exitPrompt);
         return;
       }
       setRestartDialog(false);
@@ -740,6 +838,7 @@ export default function App() {
       setRestartMessage(errorText(reason));
       setRestartDialog(false);
     } finally {
+      exitPending.current = false;
       setRestarting(false);
     }
   };
@@ -761,7 +860,7 @@ export default function App() {
         });
         setVaultNotice(`${account.label} 已从本机保险库删除。`);
       } catch (reason) {
-        setVaultError(errorText(reason));
+        setVaultError(accountError(reason));
       } finally {
         setManagingAccount(null);
       }
@@ -769,12 +868,12 @@ export default function App() {
     [forget, clearFilters],
   );
 
-  const confirmDialog = useCallback(async () => {
+  const confirmDialog = useCallback(async (force: boolean) => {
     if (!dialog) return;
     setOpenMenu(null);
     const current = dialog;
     if (current.type === "rename" && !renameValue.trim()) return;
-    if (current.type === "switch") return executeSwitch(current);
+    if (current.type === "switch") return executeSwitch(current, force);
     if (current.type === "delete") await executeDelete(current.account);
     if (current.type === "rename") await executeRename(current.account, renameValue.trim());
     setDialog(null);
@@ -940,7 +1039,7 @@ export default function App() {
     lastLive.current = live;
     if (kind)
       void invoke("notify_quota", { kind }).catch(() =>
-        setVaultError("额度通知发送失败，请检查 Windows 通知设置。"),
+        setVaultError((current) => current ?? { message: "额度通知发送失败，请检查 Windows 通知设置。" }),
       );
   }, [live, alerts, currentAccountId, readOnly]);
 
@@ -1112,10 +1211,13 @@ export default function App() {
           >
             <span>{recoveryReport.needsAttention ? "!" : "✓"}</span>
             <p>{recoveryReport.messages.join(" ")}</p>
-            <button disabled={operationBusy} onClick={() => void retryRecovery()}>
-              {recovering ? "正在恢复…" : "重试恢复"}
-            </button>
-            {!recoveryReport.needsAttention && <button onClick={() => setRecoveryReport(null)}>关闭提示</button>}
+            {recoveryReport.needsAttention ? (
+              <button disabled={operationBusy} onClick={() => void retryRecovery()}>
+                {recovering ? "正在恢复…" : "重试恢复"}
+              </button>
+            ) : (
+              <button onClick={() => setRecoveryReport(null)}>关闭提示</button>
+            )}
           </section>
         )}
 
@@ -1126,7 +1228,7 @@ export default function App() {
             {restartNeeded && (
               <button
                 onClick={() => {
-                  setForceRestart(false);
+                  setRestartPrompt(undefined);
                   setRestartDialog(true);
                 }}
                 disabled={operationBusy || readOnly}
@@ -1141,7 +1243,7 @@ export default function App() {
           <section className={`notice-bar ${vaultError || error ? "error" : ""}`}>
             <span>{vaultError || error ? "!" : addingAccount ? "↗" : "✓"}</span>
             <p>
-              {vaultError ??
+              {vaultError?.message ??
                 error ??
                 (addingAccount ? "请在刚打开的官方页面完成登录，当前 Codex 账号不会被切换。" : vaultNotice)}
             </p>
@@ -1154,7 +1256,7 @@ export default function App() {
                 </button>
               )
             )}
-            {vaultError && (
+            {vaultError?.code === "recovery_required" && (
               <button disabled={operationBusy} onClick={() => void retryRecovery()}>
                 检查并恢复
               </button>
@@ -1482,26 +1584,32 @@ export default function App() {
           onCancel={() => {
             if (!switchingAccount && !managingAccount) setDialog(null);
           }}
-          onConfirm={() => void confirmDialog()}
+          onConfirm={confirmDialog}
         />
       )}
       {restartDialog && (
         <div className="dialog-backdrop">
           <section className="dialog-panel" role="dialog" aria-modal="true" aria-labelledby="restart-title">
-            <h2 id="restart-title">{forceRestart ? "Codex 未退出，强制关闭？" : "重新启动 Codex？"}</h2>
-            <p>
-              {forceRestart
-                ? "强制关闭可能导致未保存的任务丢失，请先尝试正常退出。"
-                : "将关闭 Codex 窗口并中断正在执行的任务。当前账号认证不会再次切换。"}
-            </p>
-            <div className="dialog-actions">
-              <button className="button ghost" disabled={restarting} onClick={() => setRestartDialog(false)}>
-                取消
-              </button>
-              <button className="button primary" disabled={restarting} onClick={() => void executeRestart()}>
-                {restarting ? "正在重启…" : forceRestart ? "强制关闭并重启" : "确认重启"}
-              </button>
-            </div>
+            <h2 id="restart-title">{restartPrompt?.title ?? "重新启动 Codex？"}</h2>
+            <p>{restartPrompt?.message ?? `${EXIT_INSTRUCTIONS}将请求 Codex 正常退出后重启，当前登录保持不变。`}</p>
+            {restartPrompt ? (
+              <ExitActions
+                key={restartPrompt.title}
+                busy={restarting}
+                forceLabel={restartPrompt.canForce ? "强制关闭并重启" : undefined}
+                onCancel={() => setRestartDialog(false)}
+                onConfirm={executeRestart}
+              />
+            ) : (
+              <div className="dialog-actions">
+                <button className="button ghost" disabled={restarting} onClick={() => setRestartDialog(false)}>
+                  取消
+                </button>
+                <button className="button primary" disabled={restarting} onClick={() => void executeRestart(false)}>
+                  {restarting ? "正在重启…" : "确认重启"}
+                </button>
+              </div>
+            )}
           </section>
         </div>
       )}
