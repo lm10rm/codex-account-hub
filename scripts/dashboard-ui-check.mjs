@@ -14,6 +14,7 @@ const originalNow = Date.now;
 let offset = 0;
 Date.now = () => originalNow() + offset;
 export const state = { notifications: [], currentBackground:false, savedBackground:false, level:70, allowed:true, active: scenario === 'recovery' ? null : a, failure: scenario === 'auth-error' ? 'authentication_required' : scenario === 'stale' ? 'network' : scenario === 'recovery' ? 'local_io' : null, listeners: new Map(), mismatch: false, currentQueries: 0, savedQueries: 0, listCalls: 0, pendingLogin: null, renewed: false, switchCalls: 0, restartCalls: 0, recoveryCalls: 0 };
+state.subscriptionQueries = [];
 export function progress(requestId, phase) {
   for (const callback of state.listeners.get('login-progress') || []) callback({ payload: { requestId, phase } });
 }
@@ -27,7 +28,10 @@ export const accounts = [
   { id: b, label: '测试账号 B', email: 'b***@example.com', planType: 'plus', importedAt: 1 },
 ];
 export function snapshot(id, old = false) {
-  return { accountId: id, account: { accountType: 'chatgpt', email: id === a ? 'a***@example.com' : 'b***@example.com', planType: 'plus' },
+  const now = Math.floor(Date.now()/1000);
+  const subscription = scenario && scenario !== 'online-subscription' ? null :
+    {until: now + (id === a ? 3600 * 52 : -86400), checkedAt: now - 172800};
+  return { accountId: id, account: { accountType: 'chatgpt', email: id === a ? 'a***@example.com' : 'b***@example.com', planType: 'plus', subscription },
     primary: { usedPercent: id === a ? state.renewed ? 10 : 30 : 60, remainingPercent: id === a ? state.renewed ? 90 : 70 : 40, windowDurationMins: 300, resetsAt: Math.floor(Date.now() / 1000) + 3600 },
     secondary: null, rateLimitReachedType: null, resetCreditsAvailable: 2, capturedAt: Math.floor(Date.now() / 1000) - (old ? 1900 : 0) };
 }
@@ -60,6 +64,20 @@ export async function invoke(command, args = {}) {
       return { accounts: accounts.map(a => ({ ...a, identityPending: scenario === "pending" && a.id !== state.active, isActive: a.id === state.active })), currentAccountId: state.active, access: { mode: scenario === 'readonly' ? 'keyring' : 'file', reason: scenario === 'readonly' ? '只读模式' : null } };
     case 'discover_runtime': return { codexPath: 'fixture', codexHome: 'fixture', codexVersion: 'fixture', source: '桌面安装包', canLogin: true };
     case 'load_usage_cache': return new URLSearchParams(location.search).get('scenario') === 'stale' ? { [accounts[0].id]: snapshot(accounts[0].id, true) } : {};
+    case 'load_subscription_cache': {
+      if (scenario !== 'online-subscription') return {};
+      const accountId = accounts[0].id, now = Math.floor(Date.now() / 1000);
+      return { [accountId]: { accountId, until: now + 100 * 3600, checkedAt: now - 30, willRenew: false } };
+    }
+    case 'query_subscription': {
+      const { accountId } = args;
+      state.subscriptionQueries.push(accountId);
+      if (scenario !== 'online-subscription' || state.subscriptionFailed) throw '暂时无法获取订阅信息';
+      const checkedAt = Math.floor(Date.now() / 1000);
+      return accountId === accounts[0].id
+        ? { accountId, checkedAt, until: checkedAt + 172 * 3600, willRenew: true }
+        : { accountId, checkedAt, until: checkedAt - 86400, graceUntil: checkedAt + 52 * 3600, willRenew: true, isDelinquent: true };
+    }
     case 'query_current_usage':
       state.currentQueries++; state.currentBackground=args.background;
       if (new URLSearchParams(location.search).get('scenario') === 'concurrent-reauth' && state.currentQueries === 1) {
@@ -119,7 +137,7 @@ export async function invoke(command, args = {}) {
     case 'update_tray_current_account': state.tray=args; return;
     case 'notify_quota': state.notifications.push(args.kind); return;
     case 'open_release_page': state.opened=true; return;
-    case 'diagnose_environment': return {version:'1.0.2',cli:'fixture',source:'桌面安装包',login:true,handshake:true,desktop:true,mode:'file',reason:null,pending:0,concurrency:3};
+    case 'diagnose_environment': return {version:'1.2.1',cli:'fixture',source:'桌面安装包',login:true,handshake:true,desktop:true,mode:'file',reason:null,pending:0,concurrency:3};
     default: throw new Error('Unexpected test command: ' + command);
   }
 }
@@ -242,9 +260,45 @@ try {
       await page.screenshot({ path: process.env.HUB_PREVIEW + "/" + name + ".png", fullPage: true });
   };
   await capture("detail");
+  check(
+    (await page.locator(".account-title").allTextContents()).join("|") === "测试账号 A当前账号|测试账号 B",
+    "账号标题只显示名称和当前账号标记，不显示标识后缀",
+  );
+  const currentDate = row("测试账号 A").locator(".subscription-date");
+  const otherDate = row("测试账号 B").locator(".subscription-date");
+  check(
+    (await currentDate.locator(".subscription-source").innerText()) === "本地" &&
+      (await currentDate.innerText()).includes("剩 2 天") && (await otherDate.innerText()).includes("待更新"),
+    "订阅日期按账号展示，历史截止时间只提示待更新",
+  );
+  await otherDate.click();
+  const subscriptionPanel = page.getByRole("dialog", { name: "订阅日期" });
+  check(
+    /UTC[+-]\d\d:\d\d/.test(await subscriptionPanel.innerText()) && (await subscriptionPanel.innerText()).includes("上次检查"),
+    "订阅详情提供精确时区和独立的检查时间",
+  );
+  await capture("subscription");
+  await subscriptionPanel.getByLabel("手动记录截止日期").fill("2035-04-17");
+  await subscriptionPanel.getByRole("button", { name: "保存日期" }).click();
+  await page.reload();
+  await settled();
+  check(
+    (await otherDate.innerText()).includes("手动记录 2035-04-17") && (await currentDate.innerText()).includes("剩 2 天"),
+    "手动日期可跨重启保留且只覆盖所选账号",
+  );
+  await otherDate.click();
+  await subscriptionPanel.getByRole("button", { name: "恢复自动读取" }).click();
+  check(
+    (await otherDate.innerText()).includes("待更新") && !(await page.evaluate(() => localStorage.getItem("hub-subscription-dates"))),
+    "恢复自动读取会移除手动日期",
+  );
   await page.getByRole("button", { name: "紧凑列表" }).click();
   await page.setViewportSize({ width: 760, height: 600 });
   await capture("compact");
+  check(
+    await currentDate.evaluate((el) => el.clientHeight < 24 && el.scrollWidth <= el.clientWidth),
+    "紧凑布局在最小窗口单行显示订阅日期和剩余天数",
+  );
   check(
     await page.evaluate(
       () => document.documentElement.scrollWidth <= innerWidth && !!document.querySelector(".compact"),
@@ -709,9 +763,101 @@ try {
       "明确需要恢复时提供入口，恢复后不自动重试切换或重启",
     );
   }
+  await page.goto(`${base}/?scenario=online-subscription`);
+  await settled();
+  await otherDate.locator(".subscription-state", { hasText: "付款待处理" }).waitFor();
+  check(
+    (await currentDate.innerText()).includes("剩 4 天") &&
+      (await currentDate.locator(".subscription-state").innerText()).includes("已关闭续费") &&
+      (await page.evaluate(() => {
+        const { state, b } = window.__hubTest;
+        return state.subscriptionQueries.length === 1 && state.subscriptionQueries[0] === b;
+      })),
+    "启动时优先使用新鲜的在线记录，仅补查缺少记录的账号",
+  );
+  await capture("online-subscription");
+  await page.setViewportSize({ width: 760, height: 600 });
+  check(
+    (await otherDate.innerText()).includes("宽限期至") && (await otherDate.innerText()).includes("剩 2 天") &&
+      (await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth &&
+        [...document.querySelectorAll(".subscription-date")].every((el) => el.scrollWidth <= el.clientWidth))),
+    "宽限期按独立截止时间计算，最小窗口可展示订阅状态",
+  );
+  await otherDate.click();
+  const onlineRecord = subscriptionPanel.locator(".subscription-record");
+  const graceDetails = await onlineRecord.innerText();
+  check(
+    ["宽限期至", "本期截止时间", "付款待处理", "自动续费"].every((s) => graceDetails.includes(s)) &&
+      new Set(graceDetails.match(/\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC[+-]\d\d:\d\d/g)).size === 2,
+    "宽限期详情区分原截止时间、付款状态和续费设置",
+  );
+  check(await subscriptionPanel.evaluate((el) => el.scrollWidth <= el.clientWidth), "最小窗口下宽限期详情无横向溢出");
+  await capture("subscription-grace");
+  await closePanel();
+  await settings();
+  const autoSubscriptions = page.getByRole("dialog").getByRole("checkbox", { name: /自动查询订阅/ });
+  await autoSubscriptions.uncheck();
+  await closePanel();
+  await page.reload();
+  await settled();
+  check(
+    (await otherDate.locator(".subscription-source").innerText()) === "本地" &&
+      (await page.evaluate(() => window.__hubTest.state.subscriptionQueries.length === 0)),
+    "关闭自动查询订阅后重启不发请求，缺少在线记录时显示本地日期",
+  );
+  await currentDate.click();
+  const refreshSubscription = subscriptionPanel.getByRole("button", { name: "刷新订阅" });
+  await refreshSubscription.click();
+  await onlineRecord.filter({ hasText: "自动续费" }).waitFor();
+  await closePanel();
+  check(
+    (await currentDate.locator(".subscription-source").innerText()) === "在线" &&
+      (await currentDate.innerText()).includes("剩 7 天") &&
+      (await currentDate.locator(".subscription-state").textContent()) === "自动续费" &&
+      (await page.evaluate(() => {
+        const { state, a } = window.__hubTest;
+        return state.subscriptionQueries.length === 1 && state.subscriptionQueries[0] === a;
+      })),
+    "关闭自动查询仍能单独手动刷新订阅日期和续费状态",
+  );
+  await settings();
+  await autoSubscriptions.check();
+  await closePanel();
+  await otherDate.locator(".subscription-state", { hasText: "付款待处理" }).waitFor();
+  await currentDate.click();
+  const manualDate = new Date(Date.now() + 30 * 86_400_000).toISOString().slice(0, 10);
+  await subscriptionPanel.getByLabel("手动记录截止日期").fill(manualDate);
+  await subscriptionPanel.getByRole("button", { name: "保存日期" }).click();
+  check((await currentDate.innerText()).includes(manualDate), "手动日期优先于在线记录");
+  await currentDate.click();
+  await subscriptionPanel.getByRole("button", { name: "恢复自动读取" }).click();
+  check((await currentDate.innerText()).includes("剩 7 天"), "清除手动日期后恢复最近在线结果");
+  await page.evaluate(() => { window.__hubTest.state.subscriptionFailed = true; });
+  await currentDate.click();
+  await refreshSubscription.click();
+  await subscriptionPanel.getByRole("alert").filter({ hasText: "暂时无法获取订阅信息" }).waitFor();
+  await closePanel();
+  check(
+    (await currentDate.locator(".subscription-source").innerText()) === "缓存" &&
+      (await currentDate.innerText()).includes("剩 7 天") &&
+      (await row("测试账号 A").locator(".quota-heading strong").first().innerText()) === "70%",
+    "订阅刷新失败保留上次在线结果，额度仍可用",
+  );
+  await row("测试账号 B").getByRole("button", { name: "切换并重启", exact: true }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "切换并重启", exact: true }).click();
+  await page.locator(".account-row.active h3").filter({ hasText: "测试账号 B" }).waitFor();
+  await page.waitForFunction(() => window.__hubTest.state.currentQueries > 1);
+  await settled();
+  check(
+    (await row("测试账号 B").locator(".quota-heading strong").first().innerText()) === "40%" &&
+      (await page.evaluate(() => window.__hubTest.state.switchCalls === 1)),
+    "订阅服务不可用不影响切换和目标账号额度查询",
+  );
+  await page.setViewportSize({ width: 1120, height: 760 });
   await page.goto(`${base}/?scenario=groups`);
   await settled();
   const current = row("测试账号 A");
+  check((await currentDate.innerText()).includes("订阅日期未提供"), "缺少订阅字段不使用额度重置时间推算");
   check((await current.innerText()).includes("研发空间"), "显示工作区名称");
   check(
     (await current.locator(".quota-group").first().locator(".quota-block").count()) === 1,

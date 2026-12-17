@@ -12,6 +12,24 @@ export type History = Record<string, Point[]>;
 const validId = (id: string) => /^[a-f0-9]{24}$/.test(id);
 export const retention = 7 * 86400;
 
+// A manual entry is a local calendar date, never a guessed midnight timestamp.
+export function validSubscriptionDate(value: unknown): value is string {
+  if (typeof value !== "string" || !/^[2-9]\d{3}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = new Date(value + "T00:00:00Z");
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
+export function readSubscriptionDates(raw: string | null): Record<string, string> {
+  try {
+    const dates = Object.entries(JSON.parse(raw || "{}")).filter(
+      ([id, date]) => validId(id) && validSubscriptionDate(date),
+    );
+    return Object.fromEntries(dates) as Record<string, string>;
+  } catch {
+    return {};
+  }
+}
+
 export function readGroups(raw: string | null): Groups {
   try {
     return Object.fromEntries(

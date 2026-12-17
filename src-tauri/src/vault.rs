@@ -594,7 +594,7 @@ fn validate_account_id(account_id: &str) -> Result<(), String> {
     }
 }
 
-fn load_saved_auth(data_dir: &Path, account_id: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn load_saved_auth(data_dir: &Path, account_id: &str) -> Result<Vec<u8>, String> {
     validate_account_id(account_id)?;
     let row = find_account(data_dir, account_id)?;
     let encrypted_path = encrypted_path(data_dir, row.storage_id())?;

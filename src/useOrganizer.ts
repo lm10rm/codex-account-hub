@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { organize, readGroups, readHistory, sample, retention } from "./organize";
+import { organize, readGroups, readHistory, readSubscriptionDates, sample, retention } from "./organize";
 import type { Order, History } from "./organize";
 import type { SavedAccount, UsageSnapshot } from "./types";
 
 const GROUPS = "hub-groups",
+  SUBSCRIPTIONS = "hub-subscription-dates",
   HISTORY = "hub-history",
   ENABLED = "hub-tracking";
 const clock = () => Math.floor(Date.now() / 1000);
@@ -22,6 +23,7 @@ export function useOrganizer(
   const [search, setSearch] = useState("");
   const [order, setOrder] = useState<Order>("active");
   const [groups, setGroups] = useState(() => readGroups(localStorage.getItem(GROUPS)));
+  const [dates, setDates] = useState(() => readSubscriptionDates(localStorage.getItem(SUBSCRIPTIONS)));
   const [tracking, setTracking] = useState(() => localStorage.getItem(ENABLED) === "on");
   const [history, setHistory] = useState<History>(() => readHistory(localStorage.getItem(HISTORY), clock()));
   const [writeError, setWriteError] = useState(false);
@@ -31,13 +33,15 @@ export function useOrganizer(
     try {
       if (!Object.keys(history).length) localStorage.removeItem(HISTORY);
       localStorage.setItem(GROUPS, JSON.stringify(groups));
+      if (Object.keys(dates).length) localStorage.setItem(SUBSCRIPTIONS, JSON.stringify(dates));
+      else localStorage.removeItem(SUBSCRIPTIONS);
       localStorage.setItem(ENABLED, tracking ? "on" : "off");
       if (Object.keys(history).length) localStorage.setItem(HISTORY, JSON.stringify(history));
       setWriteError(false);
     } catch {
       setWriteError(true);
     }
-  }, [groups, tracking, history]);
+  }, [groups, dates, tracking, history]);
   useEffect(() => {
     const cutoff = Math.floor(now / 1000) - retention;
     if (Object.values(history).some((points) => points[0]?.at <= cutoff)) {
@@ -49,6 +53,7 @@ export function useOrganizer(
   }, []);
   const forget = useCallback((id: string) => {
     setGroups((items) => without(items, id));
+    setDates((items) => without(items, id));
     setHistory((items) => without(items, id));
   }, []);
   const names = [...new Set(accounts.map((a) => groups[a.id]).filter(Boolean))].sort((a, b) =>
@@ -76,6 +81,10 @@ export function useOrganizer(
   };
   const rows = organize(accounts, usage, groups, group, search, order);
   return {
+    dates,
+    setDate(id: string, date: string | null) {
+      setDates((items) => (date ? { ...items, [id]: date } : without(items, id)));
+    },
     groups,
     group,
     setGroup,

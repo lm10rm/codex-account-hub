@@ -29,6 +29,16 @@ pub struct AccountInfo {
     pub email: Option<String>,
     pub workspace_name: Option<String>,
     pub plan_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription: Option<Subscription>,
+}
+
+// Local subscription metadata in Unix seconds. Never used to authorize a switch.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Subscription {
+    pub until: u64,
+    pub checked_at: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -154,6 +164,7 @@ pub fn to_snapshot(account_result: &Value, usage_result: &Value) -> UsageSnapsho
             email: string(value, &["email"]).map(|email| redact_email(&email)),
             workspace_name: string(value, &["workspaceName", "workspace_name"]),
             plan_type: string(value, &["planType", "plan_type"]),
+            subscription: None,
         });
     let reported = |camel: &str, snake: &str| {
         [account_result, &account_result["account"], usage_result]

@@ -6,11 +6,19 @@ const source = await readFile(new URL("../src/organize.ts", import.meta.url), "u
 const { outputText } = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
 });
-const { stableRelease, organize, readGroups, readHistory, sample, retention } = await import(
+const { stableRelease, organize, readGroups, readHistory, readSubscriptionDates, sample, retention } = await import(
   "data:text/javascript;base64," + Buffer.from(outputText).toString("base64")
 );
 const id = "a".repeat(24),
   other = "b".repeat(24);
+
+test("manual subscription dates only accept real calendar days and hashed account keys", () => {
+  const raw = JSON.stringify({ [id]: "2028-02-29", [other]: "2027-02-29", unknown: "2026-12-17" });
+  assert.deepEqual(readSubscriptionDates(raw), { [id]: "2028-02-29" });
+  for (const date of ["2026-12-32", "2026-12-17T00:00:00Z", null, 123, { date: "2026-12-17" }])
+    assert.deepEqual(readSubscriptionDates(JSON.stringify({ [id]: date })), {});
+  assert.deepEqual(readSubscriptionDates("bad JSON"), {});
+});
 const snap = (at, v) => ({
   accountId: id,
   capturedAt: at,

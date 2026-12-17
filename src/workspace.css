@@ -351,6 +351,109 @@ button:disabled {
 .account-subtitle > span:not(:last-child)::after {
   margin-left: 5px;
 }
+.subscription-date {
+  display: flex;
+  max-width: 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 5px;
+  margin-top: 4px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.5;
+  cursor: pointer;
+}
+.subscription-date:hover span {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.subscription-date svg:last-child {
+  color: var(--muted);
+}
+.subscription-date:hover svg {
+  color: var(--accent);
+}
+.compact .subscription-date {
+  flex-wrap: nowrap;
+  gap: 4px;
+  margin-top: 2px;
+}
+.compact .subscription-date > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.subscription-source {
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--surface-muted);
+  color: var(--text-secondary);
+  font-size: 10px;
+}
+.subscription-state::before {
+  margin-right: 5px;
+  color: var(--muted);
+  content: "·";
+}
+.subscription-state.attention,
+.subscription-payment {
+  color: var(--warning);
+}
+.subscription-date strong {
+  color: var(--accent);
+  font-weight: 600;
+}
+.subscription-date.soon strong {
+  color: var(--warning);
+}
+.subscription-date.urgent strong {
+  color: var(--danger);
+}
+.subscription-date.unknown,
+.subscription-date.unknown strong {
+  color: var(--muted);
+}
+.subscription-toolbar {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  align-items: center;
+}
+.subscription-toolbar .button {
+  flex: none;
+  min-height: 30px;
+  padding: 6px 10px;
+  font-size: 12px;
+}
+.subscription-account,
+.subscription-local {
+  font-size: 12px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+.subscription-local summary {
+  cursor: pointer;
+}
+.dialog-panel .subscription-error {
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+.subscription-record {
+  display: grid;
+  gap: 5px;
+  margin: 12px 0;
+  padding: 14px;
+  border-radius: 10px;
+  background: var(--surface-soft);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.subscription-record strong {
+  font-size: 15px;
+  color: var(--text);
+}
 .quota-grid {
   margin-top: 16px;
   gap: 0;
@@ -563,15 +666,6 @@ button:disabled {
 }
 .compact .account-subtitle .sync-state::after {
   display: none;
-}
-.account-title .identity-hint {
-  font:
-    10px ui-monospace,
-    Consolas,
-    monospace;
-}
-.account-title .identity-hint::before {
-  content: "#";
 }
 .heading {
   min-width: 0;

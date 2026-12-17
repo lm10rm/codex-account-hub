@@ -43,6 +43,18 @@ Rust 本地核心
 
 每份额度快照携带本地哈希账号 ID。查询前后会读取认证身份，如果期间账号变化或认证消失，丢弃本次结果并返回 `account_changed`，不写入额度缓存。保险库凭据加载和隔离查询回写时也会检查身份一致。
 
+## 订阅日期
+
+在线查询走独立的 `query_subscription` 命令。后端从当前认证文件或对应保险库条目中获取登录信息，核对用户与工作区组合哈希，通过 HTTPS 向 ChatGPT 查询。只在本地读取与最终校验时持有账号读锁。网络等待期间允许切换和删除，返回时重新检查账号、导入时间和登录会话。请求限时 10 秒，响应限制为 128 KiB。查询失败不会回写登录凭据或清空之前的成功结果。
+
+服务端的 `active_until` 与 `grace_period_end_timestamp` 分别表示本期截止和宽限期结束。接受带时区的 RFC 3339 时间及 Unix 秒或毫秒，统一转换为 Unix 秒。仅当本期已结束且宽限期仍有效时显示宽限期倒计时。保留 `will_renew` 和 `is_delinquent` 的未知状态。可展示的字段随账号哈希保存到独立的 DPAPI 加密缓存。界面按本机时区展示。
+
+`useSubscriptions.ts` 在启动时载入独立缓存，串行查询到期或首次添加的账号。正常间隔 24 小时，进入截止点前后 24 小时窗口后缩短为 2 小时。失败退避从 15 分钟起，最长 6 小时。手动刷新只查询选中账号，可跳过退避。
+
+没有成功在线结果时使用本地登录快照。额度查询完成后从用于核验身份的同一份登录信息中提取 `chatgpt_subscription_active_until` 和可选的 `chatgpt_subscription_last_checked`。仅使用用户、工作区和套餐均匹配的带时区时间，通过可选的 `account.subscription` 随额度快照缓存。过期记录标为“待更新”，不使用额度重置、凭据有效期或固定时区推算订阅日期。
+
+用户手动填写的日期按账号哈希单独保存在 WebView 本地存储中，优先于自动记录显示。手动日期只比较本机日历日，不假定截止时刻。恢复自动读取或删除账号时清除该项。
+
 ## 多组额度与协议兼容
 
 `quota.rs` 统一读取 `rateLimitsByLimitId`、旧式 `rateLimits` 与可选的附加额度。优先展示 `codex` 分组，同一标识只展示一次。以分组返回的信息为主，用旧结构补足缺失内容。主次窗口独立解析，保留模型别名、受限原因和支出限制标记。无可用百分比时返回兼容性错误。协议参考 [额度响应](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server-protocol/schema/typescript/v2/GetAccountRateLimitsResponse.ts) 和 [分组字段](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server-protocol/schema/typescript/v2/RateLimitSnapshot.ts)。

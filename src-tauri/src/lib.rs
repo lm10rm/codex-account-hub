@@ -9,6 +9,7 @@ mod login;
 mod quota;
 mod recovery;
 mod runtime;
+mod subscription;
 mod usage_cache;
 mod vault;
 
@@ -785,6 +786,8 @@ async fn delete_saved_account(
     recovery::ensure_no_pending(&data_dir)?;
     let current_id = vault::current_account_id(&runtime.codex_home)?;
     vault::delete_account(&data_dir, &account_id, Some(&current_id))?;
+    app.state::<subscription::Subscriptions>()
+        .remove(&data_dir, &account_id);
     let _ = usage_cache.remove(&data_dir, &account_id).await;
     Ok(())
 }
@@ -1126,6 +1129,7 @@ pub fn run() {
                 runtime::codex_home(),
             ))));
             app.manage(UsageCache::load(&data_dir));
+            app.manage(subscription::Subscriptions::load(&data_dir));
             setup_tray(app)?;
             start_background_clock(app.handle());
             Ok(())
@@ -1149,6 +1153,8 @@ pub fn run() {
             notify_quota,
             open_release_page,
             diagnose_environment,
+            subscription::load_subscription_cache,
+            subscription::query_subscription,
             load_usage_cache,
             query_current_usage,
             list_saved_accounts,

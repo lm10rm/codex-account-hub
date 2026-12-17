@@ -93,24 +93,25 @@ async fn query_for_home(
 ) -> Result<UsageSnapshot, String> {
     let before = crate::vault::current_identity(codex_home)?;
     let result = query.await;
-    let after = crate::vault::current_identity(codex_home).ok();
-    verify_query_identity(
-        &before.key,
-        after
-            .as_ref()
-            .filter(|a| **a == before)
-            .map(|a| a.key.as_str()),
-    )?;
+    let plan = result
+        .as_ref()
+        .ok()
+        .and_then(|s| s.account.as_ref())
+        .and_then(|a| a.plan_type.as_deref());
+    // The query can rotate credentials. Check the identity and read dates from
+    // the very same post-query file, including in an isolated account home.
+    let (_, subscription) = crate::vault::read_optional_auth(codex_home)
+        .ok()
+        .flatten()
+        .and_then(|bytes| crate::identity::parse_with_subscription(&bytes, plan).ok())
+        .filter(|(after, _)| after == &before)
+        .ok_or("查询期间账号已变化，已丢弃本次结果，请重新刷新")?;
     let mut snapshot = result?;
     snapshot.account_id = before.key;
-    Ok(snapshot)
-}
-
-fn verify_query_identity(before: &str, after: Option<&str>) -> Result<(), String> {
-    if Some(before) != after {
-        return Err("查询期间账号已变化，已丢弃本次结果，请重新刷新".into());
+    if let Some(account) = &mut snapshot.account {
+        account.subscription = subscription;
     }
-    Ok(())
+    Ok(snapshot)
 }
 
 struct AppServerProcess {
@@ -419,10 +420,52 @@ mod tests {
     }
 
     #[test]
-    fn rejects_usage_when_login_changes_or_disappears_during_query() {
-        assert!(verify_query_identity("account-a", Some("account-a")).is_ok());
-        assert!(verify_query_identity("account-a", Some("account-b")).is_err());
-        assert!(verify_query_identity("account-a", None).is_err());
+    fn subscription_uses_post_query_credentials_and_only_exposes_dates() {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        tauri::async_runtime::block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("auth.json");
+            let original = crate::identity::fixture("user-secret", "team-secret", "login-secret");
+            std::fs::write(&path, &original).unwrap();
+            let mut refreshed: Value = serde_json::from_slice(&original).unwrap();
+            let payload = json!({"https://api.openai.com/auth": {
+                "chatgpt_user_id":"user-secret", "chatgpt_account_id":"team-secret",
+                "chatgpt_plan_type":"plus",
+                "chatgpt_subscription_active_until":"2025-01-01T01:02:03.000+00:00",
+                "chatgpt_subscription_last_checked":"2024-12-31T16:00:00-08:00"
+            }});
+            let body = URL_SAFE_NO_PAD.encode(payload.to_string());
+            refreshed["tokens"]["id_token"] = json!(format!("test.{body}.test"));
+            let account = json!({"account":{"type":"chatgpt", "planType":"PLUS"}});
+            let snapshot = query_for_home(dir.path().to_str().unwrap(), async {
+                std::fs::write(&path, refreshed.to_string()).unwrap();
+                Ok(to_snapshot(&account, &Value::Null))
+            })
+            .await
+            .unwrap();
+            let output = serde_json::to_value(snapshot).unwrap();
+            assert_eq!(
+                output["account"]["subscription"],
+                json!({"until":1735693323, "checkedAt":1735689600})
+            );
+            let encoded = output.to_string();
+            assert!(!encoded.contains("-secret") && !encoded.contains(&body));
+        });
+    }
+
+    #[test]
+    fn rejects_usage_when_login_disappears_during_query() {
+        tauri::async_runtime::block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("auth.json");
+            std::fs::write(&path, crate::identity::fixture("user", "team", "s")).unwrap();
+            let result = query_for_home(dir.path().to_str().unwrap(), async {
+                std::fs::remove_file(&path).unwrap();
+                Ok(to_snapshot(&json!({}), &json!({})))
+            })
+            .await;
+            assert!(result.unwrap_err().contains("查询期间账号已变化"));
+        });
     }
 
     #[test]

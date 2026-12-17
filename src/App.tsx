@@ -1,10 +1,12 @@
 import { useOrganizer } from "./useOrganizer";
+import { useSubscriptions } from "./useSubscriptions";
 import { Settings, Trends, GroupPanel } from "./Panels";
 import type { Order } from "./organize";
 import { Icon } from "./Icon";
 import { version } from "../package.json";
 import "./workspace.css";
 import { Quotas, traySummary } from "./Quotas";
+import { SubscriptionDate } from "./SubscriptionDate";
 import { Diagnostics } from "./Diagnostics";
 import { quotaAlert, shareQuery, runLimited } from "./dashboard-state";
 import { invoke } from "@tauri-apps/api/core";
@@ -354,6 +356,30 @@ export default function App() {
   const [restarting, setRestarting] = useState(false);
   const [restartDialog, setRestartDialog] = useState(false);
   const [restartMessage, setRestartMessage] = useState<string | null>(null);
+  const [autoSubscriptions, setAutoSubscriptions] = useState(() => {
+    const stored = localStorage.getItem("hub-subscription-auto");
+    return stored === null ? autoRefreshMinutes !== 0 : stored === "on";
+  });
+  const readOnly = !access || !!access.reason || !runtime || !!runtimeError;
+  const operationBusy =
+    importing ||
+    addingAccount ||
+    switchingAccount !== null ||
+    managingAccount !== null ||
+    recovering ||
+    restarting;
+  const canQuerySubscriptions = !readOnly && !recoveryReport?.needsAttention;
+  const { rows: subscriptions, refresh: refreshSubscription, forget: forgetSubscription } = useSubscriptions(
+    savedAccounts,
+    now,
+    canQuerySubscriptions,
+    operationBusy || state === "loading" || refreshingVault,
+    autoSubscriptions,
+  );
+
+  useEffect(() => {
+    localStorage.setItem("hub-subscription-auto", autoSubscriptions ? "on" : "off");
+  }, [autoSubscriptions]);
 
   useEffect(() => {
     if (!vaultNotice || vaultError || error) return;
@@ -851,6 +877,7 @@ export default function App() {
       try {
         await invoke("delete_saved_account", { accountId: account.id });
         forget(account.id);
+        forgetSubscription(account.id);
         clearFilters();
         setSavedAccounts((accounts) => accounts.filter((item) => item.id !== account.id));
         setSavedUsage((usage) => {
@@ -865,7 +892,7 @@ export default function App() {
         setManagingAccount(null);
       }
     },
-    [forget, clearFilters],
+    [forget, forgetSubscription, clearFilters],
   );
 
   const confirmDialog = useCallback(async (force: boolean) => {
@@ -901,14 +928,6 @@ export default function App() {
     [savedAccounts],
   );
   const activeAccount = sortedAccounts.find((account) => account.isActive) ?? null;
-  const readOnly = !access || !!access.reason || !runtime || !!runtimeError;
-  const operationBusy =
-    importing ||
-    addingAccount ||
-    switchingAccount !== null ||
-    managingAccount !== null ||
-    recovering ||
-    restarting;
   operationBusyRef.current = operationBusy;
   const currentSnapshot = snapshotForAccount(snapshot, currentAccountId);
   const currentName = activeAccount?.label ?? currentSnapshot?.account?.email ?? "未识别当前账号";
@@ -1001,6 +1020,7 @@ export default function App() {
     let disposed = false;
     let unlisten: (() => void) | undefined;
     void listen("background-refresh-clock", () => {
+      if (document.hidden) setNow(Date.now());
       if (autoRefreshMinutesRef.current === 0 || Date.now() < nextBackgroundRefreshAt.current) return;
       if (operationBusyRef.current || fullRefreshInFlight.current || vaultRefreshInFlight.current) {
         nextBackgroundRefreshAt.current = Date.now() + 60_000;
@@ -1140,7 +1160,12 @@ export default function App() {
             >
               <Icon name={theme === "dark" ? "sun" : "moon"} />
             </button>
-            <button className="button" onClick={() => void refresh()} disabled={refreshing || operationBusy}>
+            <button
+              className="button"
+              title="刷新全部账号的额度。点击账号卡片的日历可单独刷新订阅。"
+              onClick={() => void refresh()}
+              disabled={refreshing || operationBusy}
+            >
               <span className={refreshing ? "spin" : ""}>
                 <Icon name="refresh" size={15} />
               </span>
@@ -1267,7 +1292,7 @@ export default function App() {
         <section className="accounts-section">
           {org.writeError && (
             <section role="alert" className="notice-bar error">
-              无法写入本地存储，分组或历史变更可能未保存。
+              无法写入本地存储，分组、手动订阅日期或历史变更可能未保存。
             </section>
           )}
           <div className="toolbar">
@@ -1349,6 +1374,8 @@ export default function App() {
                   error: null,
                 };
                 const stale = isSnapshotStale(usage.snapshot, now);
+                const plan = usage.snapshot?.account?.planType ?? account.planType;
+                const subscription = subscriptions[account.id];
                 const blocked = operationBusy || readOnly || account.identityPending;
                 return (
                   <article className={`account-row ${account.isActive ? "active" : ""}`} key={account.id}>
@@ -1360,7 +1387,6 @@ export default function App() {
                         <div>
                           <div className="account-title">
                             <h3>{account.label}</h3>
-                            <span className="identity-hint">{account.id.slice(-6)}</span>
                             {account.isActive && <span className="active-badge">当前账号</span>}
                           </div>
                           <div className="account-subtitle">
@@ -1374,11 +1400,7 @@ export default function App() {
                                 {usage.snapshot.account.workspaceName}
                               </span>
                             )}
-                            <span>
-                              {usage.snapshot?.account?.planType?.toUpperCase() ??
-                                account.planType?.toUpperCase() ??
-                                "UNKNOWN PLAN"}
-                            </span>
+                            <span>{plan?.toUpperCase() ?? "UNKNOWN PLAN"}</span>
                             <span className={`sync-state ${stale ? "stale" : usage.state}`}>
                               {usage.state === "loading"
                                 ? "刷新中"
@@ -1391,12 +1413,27 @@ export default function App() {
                                   : usage.cached
                                     ? "缓存数据"
                                     : usage.state === "ready"
-                                      ? "已同步"
+                                      ? "额度已同步"
                                       : "等待刷新"}
                               {stale ? " · 数据陈旧" : ""}
                             </span>
                             <span>{formatCapturedAt(usage.snapshot?.capturedAt ?? null)}</span>
                           </div>
+                          {!account.identityPending && (plan?.toLowerCase() !== "free" || subscription?.online || org.dates[account.id]) && (
+                            <SubscriptionDate
+                              account={account}
+                              online={subscription?.online}
+                              loading={!!subscription?.loading}
+                              error={subscription?.error}
+                              onRefresh={() => refreshSubscription(account.id)}
+                              disabled={operationBusy || !canQuerySubscriptions}
+                              automatic={usage.snapshot?.account?.subscription}
+                              manual={org.dates[account.id]}
+                              now={now}
+                              compact={compact}
+                              onChange={(date) => org.setDate(account.id, date)}
+                            />
+                          )}
                         </div>
                       </div>
                       <div className="account-actions">
@@ -1542,7 +1579,7 @@ export default function App() {
         <footer className="app-footer">
           <button className="text-action scheduler" onClick={() => setPanel("settings")}>
             <Icon name="clock" size={14} />
-            {autoRefreshMinutes ? "每 " + autoRefreshMinutes + " 分钟刷新" : "自动刷新已关闭"} · 额度提醒
+            {autoRefreshMinutes ? "每 " + autoRefreshMinutes + " 分钟刷新额度" : "额度自动刷新已关闭"} · 额度提醒
             {alerts ? "已开启" : "已关闭"}
           </button>
           <span>{runtime ? runtime.source + " · " + runtime.codexVersion : "关闭窗口后驻留系统托盘"}</span>
@@ -1555,6 +1592,8 @@ export default function App() {
           setTheme={setTheme}
           interval={autoRefreshMinutes}
           setInterval={setAutoRefreshMinutes}
+          autoSubscriptions={autoSubscriptions}
+          setAutoSubscriptions={setAutoSubscriptions}
           alerts={alerts}
           setAlerts={saveAlerts}
           close={closePanel}

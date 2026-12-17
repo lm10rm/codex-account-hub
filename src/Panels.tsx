@@ -7,7 +7,7 @@ import { Icon } from "./Icon";
 import { Updates } from "./Updates";
 
 type Close = { close: () => void };
-function Panel({ title, children, close }: { title: string; children: ReactNode } & Close) {
+export function Panel({ title, children, close }: { title: string; children: ReactNode } & Close) {
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const el = ref.current!;
@@ -96,6 +96,8 @@ export function Settings({
   setTheme,
   interval,
   setInterval,
+  autoSubscriptions,
+  setAutoSubscriptions,
   alerts,
   setAlerts,
   close,
@@ -105,6 +107,8 @@ export function Settings({
   setTheme: (v: "light" | "dark") => void;
   interval: AutoRefreshMinutes;
   setInterval: (v: AutoRefreshMinutes) => void;
+  autoSubscriptions: boolean;
+  setAutoSubscriptions: (v: boolean) => void;
   alerts: boolean;
   setAlerts: (v: boolean) => void;
 } & Close) {
@@ -119,7 +123,7 @@ export function Settings({
         </select>
       </label>
       <label className="pref">
-        自动刷新
+        额度自动刷新
         <select value={interval} onChange={(e) => setInterval(Number(e.target.value) as AutoRefreshMinutes)}>
           {[0, 10, 30, 60].map((v) => (
             <option key={v} value={v}>
@@ -127,6 +131,13 @@ export function Settings({
             </option>
           ))}
         </select>
+      </label>
+      <label className="pref">
+        <span>
+          自动查询订阅
+          <small>每天向 ChatGPT 查询一次，截止日前后 24 小时内每 2 小时查询。关闭后仍可手动刷新。</small>
+        </span>
+        <input type="checkbox" checked={autoSubscriptions} onChange={(e) => setAutoSubscriptions(e.target.checked)} />
       </label>
       <label className="pref">
         <span>

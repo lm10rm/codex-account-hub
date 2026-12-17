@@ -1,4 +1,5 @@
 const paths = {
+  calendar: "M5 5h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2ZM7 3v4m10-4v4M3 10h18",
   board: "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z",
   chart: "M3 3v18h18 M6 15l5-6 4 3 6-7",
   pulse: "M2 12h5l3-8 4 16 3-8h5",

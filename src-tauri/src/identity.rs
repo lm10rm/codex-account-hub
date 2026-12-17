@@ -1,9 +1,11 @@
+use crate::quota::Subscription;
 use base64::{
     Engine,
     engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD},
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 const UNKNOWN: &str = "当前认证方式或格式无法安全识别，已停止自动写入";
 const INCOMPLETE: &str = "无法确认用户与工作区，请使用官方登录重新授权";
@@ -53,6 +55,17 @@ fn merge(dst: &mut Option<String>, value: Option<String>) -> Result<(), String> 
 }
 
 pub fn parse(bytes: &[u8]) -> Result<Identity, String> {
+    parse_with_subscription(bytes, None).map(|(identity, _)| identity)
+}
+
+fn user_id(claims: &Value) -> Option<String> {
+    field(claims, "chatgpt_user_id").or_else(|| field(claims, "user_id"))
+}
+
+pub fn parse_with_subscription(
+    bytes: &[u8],
+    plan: Option<&str>,
+) -> Result<(Identity, Option<Subscription>), String> {
     let doc: Value = serde_json::from_slice(bytes).map_err(|_| "当前 auth.json 不是有效 JSON")?;
     if !matches!(doc.get("auth_mode"), None | Some(Value::Null))
         && doc.get("auth_mode").and_then(Value::as_str) != Some("chatgpt")
@@ -74,24 +87,66 @@ pub fn parse(bytes: &[u8]) -> Result<Identity, String> {
     }
     let mut workspace = field(tokens, "account_id");
     let mut user = None;
-    for key in ["id_token", "access_token"] {
-        if let Some(claims) = tokens.get(key).and_then(Value::as_str).and_then(claims) {
-            merge(
-                &mut user,
-                field(&claims, "chatgpt_user_id").or_else(|| field(&claims, "user_id")),
-            )?;
-            merge(&mut workspace, field(&claims, "chatgpt_account_id"))?;
-        }
+    let decoded = ["id_token", "access_token"]
+        .map(|key| tokens.get(key).and_then(Value::as_str).and_then(claims));
+    for claims in decoded.iter().flatten() {
+        merge(&mut user, user_id(claims))?;
+        merge(&mut workspace, field(claims, "chatgpt_account_id"))?;
     }
     let user = user.ok_or(INCOMPLETE)?;
     let workspace = workspace.ok_or(INCOMPLETE)?;
     let composite =
         serde_json::to_vec(&("chatgpt-v2", &user, &workspace)).map_err(|_| INCOMPLETE)?;
-    Ok(Identity {
+    let identity = Identity {
         key: digest(&composite),
         user,
         workspace,
         session: field(tokens, "login_owner_id"),
+    };
+    let subscription = plan.and_then(|p| subscription_for_plan(&decoded, p));
+    Ok((identity, subscription))
+}
+
+pub(crate) fn timestamp(value: &Value) -> Option<u64> {
+    let raw = value.as_str()?;
+    if !matches!(raw.as_bytes().get(10), Some(b'T' | b't')) {
+        return None;
+    }
+    let seconds = OffsetDateTime::parse(raw, &Rfc3339).ok()?.unix_timestamp();
+    (1..=253402300799)
+        .contains(&seconds)
+        .then_some(seconds as u64)
+}
+
+// All supplied identity fields already agree. The source of a date must itself
+// identify both user and workspace, and agree with the account/read plan.
+fn subscription_for_plan(decoded: &[Option<Value>], plan: &str) -> Option<Subscription> {
+    if plan.eq_ignore_ascii_case("free") || plan.eq_ignore_ascii_case("unknown") {
+        return None;
+    }
+    let mut until = None;
+    let mut checked_at = None;
+    for claims in decoded.iter().flatten() {
+        let token_plan = claims["chatgpt_plan_type"].as_str();
+        if token_plan.is_some_and(|p| !p.eq_ignore_ascii_case(plan)) {
+            return None;
+        }
+        let end = &claims["chatgpt_subscription_active_until"];
+        if end.is_null() {
+            continue;
+        }
+        token_plan?;
+        user_id(claims)?;
+        field(claims, "chatgpt_account_id")?;
+        let seconds = timestamp(end)?;
+        if until.replace(seconds).is_some_and(|old| old != seconds) {
+            return None;
+        }
+        checked_at = checked_at.max(timestamp(&claims["chatgpt_subscription_last_checked"]));
+    }
+    Some(Subscription {
+        until: until?,
+        checked_at,
     })
 }
 
@@ -122,6 +177,57 @@ pub fn fixture(user: &str, workspace: &str, login: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn only_parses_subscription_instants_with_explicit_offsets() {
+        for date in [
+            "2025-01-01T00:00:00Z",
+            "2024-12-31T16:00:00.123456-08:00",
+            "2025-01-01T08:00:00+08:00",
+        ] {
+            assert_eq!(timestamp(&json!(date)), Some(1735689600));
+        }
+        for date in [
+            "2025-01-01",
+            "2025-01-01T00:00:00",
+            "2025-02-29T00:00:00Z",
+            "2025-01-01T00:00:00+24:00",
+            "2025-01-01T00:00:00Z suffix",
+            "1969-01-01T00:00:00Z",
+        ] {
+            assert_eq!(timestamp(&json!(date)), None);
+        }
+    }
+
+    #[test]
+    fn omits_unbound_or_conflicting_subscription_claims() {
+        let claims = json!({
+            "chatgpt_account_id":"team", "chatgpt_user_id":"user", "chatgpt_plan_type":"plus",
+            "chatgpt_subscription_active_until":"2025-01-01T00:00:00Z",
+            "chatgpt_subscription_last_checked":"invalid",
+            "exp": 1735689600, "resetsAt": 1735689600,
+        });
+        let decoded = [Some(claims.clone())];
+        assert!(subscription_for_plan(&decoded, "pro").is_none());
+        assert_eq!(
+            subscription_for_plan(&decoded, "plus").unwrap().checked_at,
+            None
+        );
+        for field in [
+            "chatgpt_user_id",
+            "chatgpt_account_id",
+            "chatgpt_plan_type",
+            "chatgpt_subscription_active_until",
+        ] {
+            let mut partial = claims.clone();
+            partial[field] = Value::Null;
+            assert!(subscription_for_plan(&[Some(partial)], "plus").is_none());
+        }
+        let mut other = claims.clone();
+        other["chatgpt_subscription_active_until"] = json!("2025-02-01T00:00:00Z");
+        assert!(subscription_for_plan(&[Some(claims), Some(other)], "plus").is_none());
+    }
 
     #[test]
     fn different_users_and_workspaces_have_distinct_keys_but_relogin_is_stable() {

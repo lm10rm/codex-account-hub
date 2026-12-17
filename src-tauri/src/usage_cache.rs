@@ -218,6 +218,7 @@ mod tests {
                 account_type: Some("chatgpt".to_string()),
                 email: Some("a***@example.com".to_string()),
                 plan_type: Some("plus".to_string()),
+                subscription: None,
             }),
             primary: Some(LimitWindow {
                 used_percent: Some(25.0),
@@ -240,10 +241,23 @@ mod tests {
     fn round_trips_non_sensitive_usage_snapshots() {
         let dir = test_dir("roundtrip");
         let mut snapshots = HashMap::new();
-        snapshots.insert("aaaaaaaaaaaaaaaaaaaaaaaa".to_string(), snapshot(42));
+        let mut usage = snapshot(42);
+        usage.account.as_mut().unwrap().subscription = Some(crate::quota::Subscription {
+            until: 1735689600,
+            checked_at: None,
+        });
+        snapshots.insert(usage.account_id.clone(), usage);
         write_cache(&dir, &snapshots).unwrap();
         let loaded = read_cache(&dir).unwrap();
         assert_eq!(loaded["aaaaaaaaaaaaaaaaaaaaaaaa"].captured_at, 42);
+        assert_eq!(
+            loaded["aaaaaaaaaaaaaaaaaaaaaaaa"]
+                .account
+                .as_ref()
+                .and_then(|account| account.subscription.as_ref())
+                .map(|s| s.until),
+            Some(1735689600)
+        );
         assert!(
             !fs::read_to_string(cache_path(&dir))
                 .unwrap()

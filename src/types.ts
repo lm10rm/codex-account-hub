@@ -1,4 +1,20 @@
+export interface OnlineSubscription {
+  accountId: string;
+  until: number;
+  checkedAt: number;
+  willRenew?: boolean | null;
+  isDelinquent?: boolean | null;
+  graceUntil?: number | null;
+}
+
+export interface Subscription {
+  /** Unix seconds. This is a local observation, not a billing confirmation. */
+  until: number;
+  checkedAt?: number | null;
+}
+
 export interface AccountInfo {
+  subscription?: Subscription | null;
   workspaceName?: string | null;
   accountType: string | null;
   email: string | null;
