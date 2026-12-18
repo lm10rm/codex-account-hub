@@ -361,6 +361,11 @@ try {
   await page.goto(base, { waitUntil: "commit" });
   await settled();
   check(await page.evaluate(() => document.documentElement.dataset.theme === "light"), "系统深色时首次启动仍默认日间模式");
+  await page.evaluate(() => localStorage.setItem("codex-account-hub-theme", "dark"));
+  await page.reload();
+  await settled();
+  check(await page.evaluate(() => document.documentElement.dataset.theme === "light" &&
+    !localStorage.getItem("codex-account-hub-theme-choice")), "升级时忽略旧版自动保存的深色，默认日间模式");
   await page.emulateMedia({ colorScheme: "light" });
   const settings = async () => page.getByRole("button", { name: "设置", exact: true }).click();
   const closePanel = async () =>
@@ -1531,6 +1536,12 @@ try {
   await settled(4);
   check(await page.evaluate(() => document.documentElement.dataset.theme === "dark"), "已有深色偏好跨启动保留");
   await capture("quota-dark");
+  await settings();
+  await page.getByRole("dialog").getByRole("combobox", { name: /外观/ }).selectOption("light");
+  await page.reload();
+  await settled(4);
+  check(await page.evaluate(() => document.documentElement.dataset.theme === "light" &&
+    localStorage.getItem("codex-account-hub-theme-choice") === "light"), "设置中主动选择日间模式后跨启动保留");
   assert.deepEqual(errors, [], "浏览器没有未捕获异常");
 } finally {
   await browser?.close();

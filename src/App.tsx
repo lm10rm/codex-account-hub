@@ -152,9 +152,8 @@ function formatCapturedAt(timestamp: number | null) {
   }).format(new Date(timestamp * 1_000));
 }
 
-function initialTheme(): Theme {
-  return window.localStorage.getItem("codex-account-hub-theme") === "dark" ? "dark" : "light";
-}
+// The old theme key also stored automatic OS choices. Only persist explicit selections now.
+const THEME_KEY = "codex-account-hub-theme-choice";
 
 function ExitActions({
   busy,
@@ -340,7 +339,11 @@ function ConfirmDialog({
 export default function App() {
   const [compact, setCompact] = useState(() => localStorage.getItem("hub-layout") === "compact");
   const [filter, setFilter] = useState<"all" | "low" | "issue">("all");
-  const [theme, setTheme] = useState<Theme>(initialTheme);
+  const [theme, setTheme] = useState<Theme>(() => localStorage.getItem(THEME_KEY) === "dark" ? "dark" : "light");
+  function chooseTheme(next: Theme) {
+    setTheme(next);
+    localStorage.setItem(THEME_KEY, next);
+  }
   const [access, setAccess] = useState<AccountList["access"] | null>(null);
   const [runtimeError, setRuntimeError] = useState<string | null>(null);
   const [restartPrompt, setRestartPrompt] = useState<ExitPrompt>();
@@ -496,7 +499,6 @@ export default function App() {
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
-    window.localStorage.setItem("codex-account-hub-theme", theme);
   }, [theme]);
 
   useEffect(() => {
@@ -1323,7 +1325,7 @@ export default function App() {
             <button
               className="icon-button"
               aria-label={theme === "dark" ? "切换到浅色模式" : "切换到深色模式"}
-              onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+              onClick={() => chooseTheme(theme === "dark" ? "light" : "dark")}
             >
               <Icon name={theme === "dark" ? "sun" : "moon"} />
             </button>
@@ -1769,7 +1771,7 @@ export default function App() {
         <Settings
           org={org}
           theme={theme}
-          setTheme={setTheme}
+          setTheme={chooseTheme}
           interval={autoRefreshMinutes}
           setInterval={setAutoRefreshMinutes}
           autoSubscriptions={autoSubscriptions}
