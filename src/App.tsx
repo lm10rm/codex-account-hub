@@ -153,9 +153,7 @@ function formatCapturedAt(timestamp: number | null) {
 }
 
 function initialTheme(): Theme {
-  const saved = window.localStorage.getItem("codex-account-hub-theme");
-  if (saved === "light" || saved === "dark") return saved;
-  return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  return window.localStorage.getItem("codex-account-hub-theme") === "dark" ? "dark" : "light";
 }
 
 function ExitActions({

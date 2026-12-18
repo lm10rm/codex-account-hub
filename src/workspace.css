@@ -683,7 +683,7 @@ button:disabled {
     display: none;
   }
   .compact .account-row {
-    grid-template-columns: minmax(125px, 1fr) minmax(185px, 1.35fr) 164px;
+    grid-template-columns: minmax(125px, 1fr) minmax(244px, 1.35fr) 142px;
     gap: 8px;
     padding: 10px;
   }
@@ -692,7 +692,7 @@ button:disabled {
     display: none;
   }
   .compact article > .quota-group .quota-block {
-    padding: 0 6px;
+    padding: 0 5px;
   }
   .compact .quota-heading {
     flex-wrap: wrap;

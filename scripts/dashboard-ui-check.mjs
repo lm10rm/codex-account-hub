@@ -40,6 +40,11 @@ export const accounts = [
   { id: b, label: '测试账号 B', email: 'b***@example.com', planType: 'plus', importedAt: 1 },
 ];
 if (scenario === "aliases") accounts[0].label = accounts[0].email;
+if (scenario === "depleted") {
+  for (const letter of ["c", "d"]) {
+    accounts.push({ ...accounts[1], id: letter.repeat(24), label: "测试账号 " + letter.toUpperCase() });
+  }
+}
 if (scenario === "same-name") {
   Object.assign(accounts[1], {id:'b'.repeat(18)+'aaaaaa',label:accounts[0].label,email:accounts[0].email});
 }
@@ -49,9 +54,21 @@ export function snapshot(id, old = false) {
   const subscription = scenario && scenario !== 'online-subscription' ? null :
     {until: now + (id === a ? 3600 * 52 : -86400), checkedAt: now - 172800};
   const displayEmail = id === a ? 'alice.work+project.long.address@example.com' : id === b ? 'ben@example.com' : 'chris@example.com';
-  return { accountId: id, account: { accountType: 'chatgpt', displayEmail, email: id === a ? 'a***@example.com' : 'b***@example.com', planType: 'plus', subscription },
+  const result = { accountId: id, account: { accountType: 'chatgpt', displayEmail, email: id === a ? 'a***@example.com' : 'b***@example.com', planType: 'plus', subscription },
     primary: { usedPercent: id === a ? state.renewed ? 10 : 30 : 60, remainingPercent: id === a ? state.renewed ? 90 : 70 : 40, windowDurationMins: 300, resetsAt: Math.floor(Date.now() / 1000) + 3600 },
     secondary: null, rateLimitReachedType: null, resetCreditsAvailable: 2, capturedAt: Math.floor(Date.now() / 1000) - (old ? 1900 : 0) };
+  if (scenario === "depleted") {
+    const quota = (remainingPercent, windowDurationMins, hours) => ({
+      remainingPercent, usedPercent: 100 - remainingPercent, windowDurationMins, resetsAt: now + hours * 3600,
+    });
+    result.ordinaryUsageAllowed = id === a;
+    result.groups = [{
+      id: "codex", name: "Codex", reason: id === a ? null : "rate_limit_reached",
+      primary: id === b ? null : quota(id === a ? 100 : 0, 300, 3.5),
+      secondary: quota(id === a ? 52 : id.startsWith("c") ? 61 : 0, 10080, 77),
+    }];
+  }
+  return result;
 }
 window.__hubTest = { a, b, state, progress, advance: ms => offset += ms, emit: event => { for (const callback of state.listeners.get(event) || []) callback({}); } };
 `;
@@ -145,7 +162,7 @@ export async function invoke(command, args = {}) {
     case 'copy_login_url': state.copies.push(args); return;
     case 'get_diagnostics':
       state.diagnosticReads++;
-      return { version: '1.3.1', cli: 'fixture-cli', events: [
+      return { version: '1.3.2', cli: 'fixture-cli', events: [
         { at: Math.floor(Date.now() / 1000), account: '账号 …f0ab12', action: '额度查询', detail: 'account/read · TOKEN_REVOKED' },
       ] };
     case 'export_diagnostics': return 'downloads/test-diagnostics.json';
@@ -185,7 +202,7 @@ export async function invoke(command, args = {}) {
         snap.userVerified=true; snap.workspaceVerified=true; snap.ordinaryUsageAllowed=state.allowed;
         snap.primary.remainingPercent=state.level;
         snap.groups=[
-          {id:'codex',primary:snap.primary,secondary:null},
+          {id:'codex',primary:snap.primary,secondary:null,reason:state.reason,spendControlReached:state.spend},
           {id:'special',name:'模型专属',model:'example-model',secondary:{...snap.primary,remainingPercent:0,windowDurationMins:10080},reason:'rate_limit_reached'},
         ];
         if (state.modelOnly) {
@@ -340,8 +357,11 @@ try {
     console.log(`PASS ${message}`);
   };
 
+  await page.emulateMedia({ colorScheme: "dark" });
   await page.goto(base, { waitUntil: "commit" });
   await settled();
+  check(await page.evaluate(() => document.documentElement.dataset.theme === "light"), "系统深色时首次启动仍默认日间模式");
+  await page.emulateMedia({ colorScheme: "light" });
   const settings = async () => page.getByRole("button", { name: "设置", exact: true }).click();
   const closePanel = async () =>
     page.getByRole("dialog").getByRole("button", { name: "关闭", exact: true }).click();
@@ -1335,6 +1355,30 @@ try {
     "订阅服务不可用不影响切换和目标账号额度查询",
   );
   await page.setViewportSize({ width: 1120, height: 760 });
+  await page.goto(`${base}/?scenario=depleted`);
+  await settled(4);
+  const emptyTracks = page.locator(".quota-track.empty");
+  check(await emptyTracks.count() === 4 && await emptyTracks.evaluateAll(tracks => tracks.every(track => {
+    const block = track.closest(".quota-block");
+    return block.querySelector("strong").textContent === "0%" && block.querySelector(".quota-time").textContent.includes("后重置")
+      && track.firstElementChild.style.width === "0%" && getComputedStyle(track).backgroundColor !==
+        getComputedStyle(document.querySelector(".quota-track:not(.empty)")).backgroundColor;
+  })), "周额度、短期额度或双窗口耗尽时保留 0%、浅红空轨和重置时间");
+  check(await row("测试账号 C").locator(".quota-heading strong").last().innerText() === "61%" &&
+    !await page.locator(".quota-reason, .group-title, .account-error").count(), "耗尽窗口不重复报错，其他窗口保持原值");
+  const sameHeight = () => page.locator(".account-row").evaluateAll(rows => new Set(rows.map(row => row.offsetHeight)).size === 1);
+  check(await sameHeight(), "详细视图耗尽卡片与正常卡片等高");
+  await capture("quota-detail");
+  await page.getByRole("button", { name: "紧凑列表" }).click();
+  await page.setViewportSize({ width: 1440, height: 720 });
+  check(await sameHeight(), "紧凑列表耗尽卡片与正常卡片等高");
+  await capture("quota-compact");
+  await page.setViewportSize({ width: 760, height: 600 });
+  await capture("quota-narrow");
+  check(await sameHeight() && await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+    "最小宽度下单周与双窗口耗尽卡片等高且无横向溢出");
+  await page.getByRole("button", { name: "详细视图" }).click();
+  await page.setViewportSize({ width: 1120, height: 760 });
   await page.goto(`${base}/?scenario=groups`);
   await settled();
   const current = row("测试账号 A");
@@ -1387,7 +1431,10 @@ try {
   await sync(10, true);
   await sync(8, true);
   await sync(0, false);
+  check(!await current.locator(":scope > .quota-group .quota-reason, :scope > p.quota-reason").count(), "只有常规额度不可用信号时，0% 不重复提示");
   await sync(90, false);
+  const mainReason = current.locator(":scope > .quota-group .quota-reason");
+  check(await mainReason.innerText() === "额度受限", "仍有剩余额度但服务端限制时保留一条提示");
   check(
     await page.evaluate(() => window.__hubTest.state.notifications.join(",") === "low,blocked"),
     "低额度只提醒一次，比例上升不误报恢复",
@@ -1471,6 +1518,19 @@ try {
     return (luminance(foreground)+0.05)/(luminance(background)+0.05) >= 4.5;
   }),"深色模式账号标题保持可读对比度");
   await capture("dark");
+  await page.evaluate(() => { window.__hubTest.state.reason = "workspace_owner_credits_depleted"; });
+  await sync(0, false);
+  check(await mainReason.innerText() === "工作区点数已用尽", "工作区点数限制在 0% 时仍有具体原因");
+  await page.evaluate(() => {
+    window.__hubTest.state.reason = "rate_limit_reached";
+    window.__hubTest.state.spend = true;
+  });
+  await sync(0, false);
+  check(await mainReason.innerText() === "已达到支出上限", "支出限制不会被通用上限提示覆盖");
+  await page.goto(`${base}/?scenario=depleted`);
+  await settled(4);
+  check(await page.evaluate(() => document.documentElement.dataset.theme === "dark"), "已有深色偏好跨启动保留");
+  await capture("quota-dark");
   assert.deepEqual(errors, [], "浏览器没有未捕获异常");
 } finally {
   await browser?.close();

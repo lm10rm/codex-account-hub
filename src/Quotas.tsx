@@ -44,7 +44,7 @@ function QuotaBlock({ window, tone, now }: { window: LimitWindow | null; tone: "
         <span>{formatWindow(window?.windowDurationMins ?? null)}剩余</span>
         <strong>{remaining === null ? "—" : percentage(remaining)}</strong>
       </div>
-      <div className="quota-track" aria-label={`剩余额度 ${remaining ?? "未知"}%`}>
+      <div className={remaining === 0 ? "quota-track empty" : "quota-track"} aria-label={`剩余额度 ${remaining ?? "未知"}%`}>
         <div className={`quota-fill ${tone}`} style={{ width: `${width}%` }} />
       </div>
       <div className="quota-time">
@@ -76,20 +76,33 @@ function groupTitle(g:LimitGroup) {
   return g.name || (g.id === "codex" ? "Codex" : g.id);
 }
 
+function limitMessage(group: LimitGroup, main?: UsageSnapshot) {
+  const { reason, primary, secondary, spendControlReached } = group;
+  if (group.id === "codex" && (!reason || reason === "rate_limit_reached")) {
+    // A zero window already shows which quota ran out and when it resets.
+    if (primary?.remainingPercent === 0 || secondary?.remainingPercent === 0 || spendControlReached) return null;
+    return reason || main?.ordinaryUsageAllowed === false ? "额度受限" : null;
+  }
+  if (!reason) return null;
+  return Object.hasOwn(reasons, reason) ? reasons[reason] : "额度受限";
+}
+
 function Group({group,now,main}:{group:LimitGroup;now:number;main?:UsageSnapshot}) {
-  const {primary,secondary,model,reason,spendControlReached}=group;
+  const {primary,secondary,model,spendControlReached}=group;
   const title = groupTitle(group);
+  const showTitle = group.id !== "codex" || title.toLowerCase() !== "codex" || !!model;
+  const message = limitMessage(group, main);
   const single = !primary || !secondary;
   const credits = main?.resetCreditsAvailable;
   const lastCheck = main?.resetCreditsCheckedAt;
   const creditNote = lastCheck ? "上次查询 " + formatExactTime(lastCheck)
     : main?.resetCreditsSkipped ? "本次未查" : credits == null ? "未提供" : "当前可用";
   return <div className="quota-group">
-    {(!main || group.id !== "codex" || group.name || model || reason || spendControlReached) &&
+    {(showTitle || message || spendControlReached) &&
       <div className="group-title">
-        <strong>{title}</strong>
+        {showTitle && <strong>{title}</strong>}
         {model && model!==title && <span className="model-name">{model}</span>}
-        {reason && <span className="quota-reason">{Object.hasOwn(reasons,reason) ? reasons[reason] : "服务端报告额度受限"}</span>}
+        {message && <span className="quota-reason">{message}</span>}
         {spendControlReached && <span className="quota-reason">已达到支出上限</span>}
       </div>}
     <div className={"quota-grid"+(single?" single":"")+(main?"":" extra")}>
@@ -113,8 +126,9 @@ export function Quotas({snapshot,now,loading}:{snapshot:UsageSnapshot|null;now:n
   const main = ordinary ?? snapshot.groups![0];
   const more = snapshot.groups?.filter((g) => g !== main) ?? [];
   return <>
-    {snapshot.ordinaryUsageAllowed===false && <p className="quota-reason">服务端报告常规额度暂不可用</p>}
-    {!ordinary && <p className="quota-reason">未提供默认额度，以下为专属额度</p>}
+    {!ordinary && <p className="quota-reason">
+      {snapshot.ordinaryUsageAllowed === false ? "常规额度受限" : "未提供默认额度"}，以下为专属额度
+    </p>}
     <Group group={main} main={snapshot} now={now} />
     {more.length>0 && <details className="more-limits">
       <summary><strong>其他额度 · {more.length}</strong><span>{more.map(g=>g.model || groupTitle(g)).join(" / ")}</span></summary>
