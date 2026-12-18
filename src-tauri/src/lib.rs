@@ -7,6 +7,7 @@ mod codex_desktop;
 mod compatibility;
 mod diagnostics;
 mod identity;
+mod json_import;
 mod login;
 mod login_browser;
 mod quota;
@@ -1216,6 +1217,7 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main_window(app);
         }))
+        .manage(json_import::Imports::default())
         .manage(account_ops::Browser::default())
         .manage(OperationState::default())
         .manage(Arc::new(login::LoginState::default()))
@@ -1233,7 +1235,21 @@ pub fn run() {
             start_background_clock(app.handle());
             Ok(())
         })
+        .on_webview_event(|view, event| {
+            if view.label() == "main"
+                && let tauri::WebviewEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) =
+                    event
+            {
+                json_import::dropped(view.app_handle(), paths);
+            }
+        })
         .on_window_event(|window, event| {
+            if window.label() == "main"
+                && let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) =
+                    event
+            {
+                json_import::dropped(window.app_handle(), paths);
+            }
             if window.label() == "main"
                 && let tauri::WindowEvent::CloseRequested { api, .. } = event
                 && !window.state::<TrayState>().exiting.load(Ordering::SeqCst)
@@ -1264,6 +1280,10 @@ pub fn run() {
             query_current_usage,
             list_saved_accounts,
             import_current_account,
+            json_import::begin_json_import,
+            json_import::close_json_import,
+            json_import::preview_json_import,
+            json_import::confirm_json_import,
             query_saved_usage,
             add_account_with_login,
             reauthorize_account,

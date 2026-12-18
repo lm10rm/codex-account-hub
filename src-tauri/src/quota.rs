@@ -234,7 +234,7 @@ fn number_u64(value: &Value, keys: &[&str]) -> Option<u64> {
         .find_map(|key| value.get(key).and_then(Value::as_u64))
 }
 
-fn redact_email(email: &str) -> String {
+pub(crate) fn redact_email(email: &str) -> String {
     let Some((local, domain)) = email.split_once('@') else {
         return "***".to_string();
     };

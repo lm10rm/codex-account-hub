@@ -1,3 +1,4 @@
+import { AddAccount } from "./AddAccount";
 import { useLoginFlow, loginOptions } from "./LoginFlow";
 import { useOrganizer } from "./useOrganizer";
 import { useSubscriptions } from "./useSubscriptions";
@@ -360,6 +361,7 @@ export default function App() {
   const operationBusyRef = useRef(false);
   const [importing, setImporting] = useState(false);
   const [addingAccount, setAddingAccount] = useState(false);
+  const [chooseAddition, setChooseAddition] = useState(false);
   const [switchingAccount, setSwitchingAccount] = useState<string | null>(null);
   const [managingAccount, setManagingAccount] = useState<string | null>(null);
   const [openMenu, setOpenMenu] = useState<string | null>(null);
@@ -381,6 +383,7 @@ export default function App() {
   const readOnly = !access || !!access.reason || !runtime || !!runtimeError;
   const operationBusy =
     importing ||
+    chooseAddition ||
     addingAccount ||
     switchingAccount !== null ||
     managingAccount !== null ||
@@ -747,6 +750,27 @@ export default function App() {
       setImporting(false);
     }
   }, [refresh, clearFilters, reconcileAccounts]);
+
+  const importedBackups = async (snapshots: UsageSnapshot[], needsRecovery: boolean) => {
+    if (needsRecovery) {
+      setRecoveryReport({ messages: ["认证临时文件待处理，请检查并恢复。"], needsAttention: true, restartSuggested: false });
+    }
+    if (snapshots.length) {
+      clearFilters();
+      setVaultError(null);
+      setVaultNotice(null);
+      setSavedUsage((previous) => {
+        const next = { ...previous };
+        for (const snapshot of snapshots) next[snapshot.accountId] = { state: "ready", snapshot, error: null };
+        return next;
+      });
+      for (const snapshot of snapshots) {
+        backgroundFailures.current.delete(snapshot.accountId);
+        record(snapshot);
+      }
+    }
+    await reconcileAccounts();
+  };
 
   const addAccount = useCallback(async () => {
     setAddingAccount(true);
@@ -1254,22 +1278,13 @@ export default function App() {
               </span>
               {refreshing ? "正在刷新" : "刷新全部"}
             </button>
-            {!activeAccount && (
-              <button
-                className="button secondary"
-                onClick={() => void importCurrent()}
-                disabled={operationBusy || readOnly || !currentAccountId}
-              >
-                {importing ? "正在保存…" : "导入当前账号"}
-              </button>
-            )}
             <button
               className="button primary"
-              onClick={() => void addAccount()}
-              disabled={operationBusy || readOnly || !runtime?.canLogin}
+              onClick={() => setChooseAddition(true)}
+              disabled={operationBusy || readOnly}
             >
               <Icon name="plus" />
-              {addingAccount ? "等待登录…" : "添加账号"}
+              {addingAccount ? "等待登录…" : importing ? "正在导入…" : "添加账号"}
             </button>
           </div>
         </header>
@@ -1295,6 +1310,16 @@ export default function App() {
               更新已保存授权
             </button>
           </section>
+        )}
+        {chooseAddition && (
+          <AddAccount
+            canLogin={!!runtime?.canLogin}
+            current={activeAccount ? "saved" : currentAccountId ? "available" : "missing"}
+            onClose={() => setChooseAddition(false)}
+            onLogin={() => { setChooseAddition(false); void addAccount(); }}
+            onCurrent={() => { setChooseAddition(false); void importCurrent(); }}
+            onImported={importedBackups}
+          />
         )}
         {loginDialog}
 

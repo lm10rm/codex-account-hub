@@ -28,7 +28,7 @@ fn field(value: &Value, name: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn claims(token: &str) -> Option<Value> {
+fn token_body(token: &str) -> Option<Value> {
     let mut parts = token.split('.');
     parts.next()?;
     let data = parts.next()?;
@@ -40,8 +40,30 @@ fn claims(token: &str) -> Option<Value> {
         .decode(data)
         .or_else(|_| URL_SAFE.decode(data))
         .ok()?;
-    let mut body = serde_json::from_slice::<Value>(&bytes).ok()?;
+    serde_json::from_slice::<Value>(&bytes).ok()
+}
+
+fn claims(token: &str) -> Option<Value> {
+    let mut body = token_body(token)?;
     Some(body.get_mut("https://api.openai.com/auth")?.take())
+}
+
+// A hint for the local review step only. Never use it to establish identity.
+pub(crate) fn preview_email(doc: &Value) -> Option<String> {
+    let body = token_body(doc["tokens"]["id_token"].as_str()?)?;
+    let email = body.get("email")?.as_str()?;
+    let (name, domain) = email.split_once('@')?;
+    if name.is_empty()
+        || email.len() > 254
+        || !domain.contains('.')
+        || !domain
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        || !name.chars().next()?.is_alphanumeric()
+    {
+        return None;
+    }
+    Some(crate::quota::redact_email(email))
 }
 
 fn merge(dst: &mut Option<String>, value: Option<String>) -> Result<(), String> {

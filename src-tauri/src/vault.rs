@@ -294,7 +294,7 @@ pub(crate) fn read_optional_auth(codex_home: &str) -> Result<Option<Vec<u8>>, St
     }
 }
 
-fn same_tokens(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn same_tokens(a: &[u8], b: &[u8]) -> bool {
     let tokens = |raw: &[u8]| {
         serde_json::from_slice::<serde_json::Value>(raw)
             .ok()?
@@ -606,9 +606,32 @@ pub fn import_current(
     label: Option<String>,
 ) -> Result<SavedAccount, String> {
     let auth = read_optional_auth(codex_home)?.ok_or("无法读取当前认证文件")?;
-    let id = auth_identity(&auth)?;
+    store_auth(data_dir, &auth, account, label, false)
+}
+
+// Commit exactly the verified bytes. An external backup must never take the
+// update branch, even if an account appeared since the preview.
+pub(crate) fn import_new_backup(
+    data_dir: &Path,
+    auth: &[u8],
+    account: AccountInfo,
+) -> Result<SavedAccount, String> {
+    store_auth(data_dir, auth, Some(account), None, true)
+}
+
+fn store_auth(
+    data_dir: &Path,
+    auth: &[u8],
+    account: Option<AccountInfo>,
+    label: Option<String>,
+    insert_only: bool,
+) -> Result<SavedAccount, String> {
+    let id = auth_identity(auth)?;
     let mut index = read_index(data_dir)?;
     let existing = index.accounts.iter().find(|value| value.id == id).cloned();
+    if insert_only && existing.is_some() {
+        return Err("账号已经存在，未覆盖已保存授权".into());
+    }
     let email = account
         .as_ref()
         .and_then(|value| value.email.clone())
@@ -660,7 +683,7 @@ pub fn import_current(
     } else {
         index.accounts.push(saved.clone());
     }
-    atomic_write(&ciphertext, &protect(&auth)?)?;
+    atomic_write(&ciphertext, &protect(auth)?)?;
     if let Err(error) = write_index(data_dir, &index) {
         match previous {
             Some(bytes) => atomic_write(&ciphertext, &bytes)?,

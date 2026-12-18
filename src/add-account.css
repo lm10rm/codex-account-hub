@@ -1,0 +1,121 @@
+.add-methods {
+  display: grid;
+  gap: 10px;
+}
+.add-methods button,
+.import-drop {
+  background: var(--surface-soft);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  cursor: pointer;
+  color: var(--text);
+  font-weight: 650;
+  font-size: 14px;
+  padding: 17px;
+  line-height: 1.5;
+}
+.add-methods button {
+  display: grid;
+  grid-template-columns: 24px 1fr auto;
+  gap: 14px;
+  align-items: center;
+  text-align: left;
+}
+.add-methods button:not(:disabled)::after {
+  content: "›";
+  color: var(--muted);
+  font-size: 22px;
+}
+.add-methods button:disabled,
+.import-drop:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.add-methods svg,
+.import-drop svg,
+.import-summary,
+.import-imported {
+  color: var(--accent);
+}
+.add-methods small,
+.import-drop small,
+.import-rows small {
+  display: block;
+  color: var(--text-secondary);
+  font-weight: 400;
+  font-size: 12px;
+  margin-top: 4px;
+}
+.import-drop {
+  width: 100%;
+  min-height: 172px;
+  display: grid;
+  justify-items: center;
+  align-content: center;
+  gap: 8px;
+  border: 1.5px dashed var(--border-strong);
+}
+.import-drop span {
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--text-secondary);
+}
+.import-drop kbd {
+  color: var(--text);
+  border-radius: 4px;
+  padding: 1px 5px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+}
+.add-methods button:hover:enabled,
+.import-drop:hover:enabled,
+.import-drop.dragging {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.json-import p {
+  margin: 12px 0;
+}
+.import-summary,
+.import-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 15px 0 10px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.import-actions {
+  margin: 20px 0 0;
+  justify-content: flex-end;
+}
+.import-actions button:first-child:not(:last-child) {
+  margin-right: auto;
+}
+.import-rows {
+  list-style: none;
+  margin: 0;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow-y: auto;
+  max-height: min(34vh, 300px);
+}
+.import-rows li {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr) minmax(0, 44%);
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  padding: 12px 0;
+  overflow-wrap: anywhere;
+}
+.import-rows li + li { border-top: 1px solid var(--border); }
+.import-rows input { accent-color: var(--accent); margin: 0; width: 16px; height: 16px; }
+.import-rows li span:last-child { text-align: right; }
+.import-rows strong { color: var(--text); font-size: 13px; }
+.import-ready, .import-duplicate, .import-current { color: var(--text-secondary); }
+.import-conflict { color: var(--warning); }
+.json-import [role="alert"], .import-failed, .import-invalid { color: var(--danger); }

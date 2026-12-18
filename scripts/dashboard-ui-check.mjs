@@ -19,6 +19,10 @@ state.revision = 1;
 state.savedIds = [];
 state.subscriptionQueries = [];
 state.loginCalls = [];
+state.jsonRead = [];
+state.jsonConfirmed = [];
+state.jsonRevision = 0;
+if (scenario === 'current-import') state.active = 'outside-account';
 state.browserCalls = [];
 state.copies = [];
 state.diagnosticReads = 0;
@@ -73,7 +77,39 @@ export async function invoke(command, args = {}) {
         return added;
       }
       return accounts[0];
+    case 'begin_json_import': state.jsonOwner = args.requestId; return;
+    case 'close_json_import':
+      if (state.jsonOwner === args.requestId) state.jsonOwner = null;
+      return;
+    case 'preview_json_import': {
+      if (args.requestId !== state.jsonOwner) throw "预览已失效";
+      state.jsonRead.push(args.source);
+      const item = { source: '备份.json', email: 'c***@example.test', status: 'ready', message: '待在线验证' };
+      if (args.source === 'picker' && state.cancelPick) return null;
+      return {
+        revision: ++state.jsonRevision,
+        rows: args.source === 'paste' ? [{ ...item, source: '剪贴板文本' }] : [
+          item, { ...item, source: 'B.json', email: 'b***@example.test', status: 'duplicate', message:'已保存相同授权' },
+          { ...item, source: 'invalid.json', email: null, status:'invalid', message: 'JSON 格式错误' },
+          { ...item, source: 'D.json', email: 'd***@example.test' },
+          { ...item, source: 'E.json', email: 'e***@example.test' },
+        ],
+      };
+    }
+    case 'confirm_json_import': {
+      if (args.requestId !== state.jsonOwner || args.revision !== state.jsonRevision || ![0,3].includes(args.index))
+        throw '错误的导入目标';
+      if (scenario === "stop-import" && args.index === 0) await new Promise(resolve => { state.continueImport = resolve; });
+      const firstFailure = args.index === 3 && !state.jsonConfirmed.includes(3);
+      state.jsonConfirmed.push(args.index);
+      if (firstFailure) return { status:'failed', message:'网络异常', retryable:true, usage:null };
+      const id = args.index === 0 ? 'file-c' : 'file-d';
+      accounts.push({ ...accounts[0], id, label:'备份账号 ' + id, email:'c***@example.test' });
+      return { status:'imported', message:'已导入', retryable:false, usage:snapshot(id) };
+    }
     case 'import_current_account':
+      if (scenario === 'current-import')
+        accounts.push({ ...accounts[0], id:state.active, label:'当前导入' });
       if (args.expectedId !== state.active || args.expectedRevision !== state.revision) throw '登录已变化';
       state.syncNeeded = false;
       state.updated = args.expectedId;
@@ -540,6 +576,83 @@ try {
       (await row("测试账号 B").locator(".quota-heading strong").first().innerText()) === "40%",
       "错误归属响应不覆盖已有额度",
     );
+    await page.goto(`${base}/?scenario=json-import`);
+    await settled();
+    await page.setViewportSize({ width: 760, height: 600 });
+    const adder = page.locator("dialog.account-adder");
+    const chooseAdd = () => page.getByRole("button", { name: "添加账号", exact: true }).click();
+    const chooseJson = () => adder.getByRole("button", { name: /导入 JSON/ }).click();
+    await chooseAdd();
+    check(await adder.getByRole("button", {name:/导入当前账号/}).isDisabled() &&
+      await page.evaluate(() => !window.__hubTest.state.loginCalls.length), "选择添加方式前不启动登录，当前已保存时禁止重复导入");
+    if (process.env.HUB_PREVIEW) await page.screenshot({path: process.env.HUB_PREVIEW + "/add.png"});
+    await chooseJson();
+    const pickFiles = adder.getByRole("button", {name:/选择或拖入/});
+    await page.waitForFunction(() => document.querySelector(".import-drop:enabled"));
+    if (process.env.HUB_PREVIEW) await page.screenshot({path: process.env.HUB_PREVIEW + "/paste.png"});
+    check(await page.evaluate(() => !window.__hubTest.state.jsonRead.length), "进入导入窗口不会自动读取剪贴板");
+    await page.keyboard.press("Control+v");
+    await adder.getByText("剪贴板文本").waitFor();
+    check(await adder.getByText("c***@example.test").isVisible() &&
+      await page.evaluate(() => window.__hubTest.state.jsonRead.join() === "paste" && !window.__hubTest.state.jsonConfirmed.length),
+      "Ctrl+V 只触发脱敏预览，未经确认不写入");
+    await adder.getByRole("button", {name:"取消"}).click();
+    await page.waitForFunction(() => !window.__hubTest.state.jsonOwner);
+    await page.keyboard.press("Control+v");
+    check(await page.evaluate(() => window.__hubTest.state.jsonRead.length === 1 && !window.__hubTest.state.jsonConfirmed.length), "取消后释放预览并停止监听粘贴");
+    await chooseAdd();
+    await chooseJson();
+    await page.evaluate(() => { window.__hubTest.state.cancelPick = true; });
+    await pickFiles.click();
+    await page.waitForFunction(() => window.__hubTest.state.jsonRead.length === 2 && document.querySelector(".import-drop:enabled"));
+    check(await pickFiles.isVisible(), "文件选择器取消后可继续操作");
+    await page.evaluate(() => { window.__hubTest.state.cancelPick = false; });
+    await pickFiles.click();
+    await adder.getByText("已保存相同授权").waitFor();
+    check(await adder.getByRole("checkbox").count() === 3, "多选文件预览排除已保存和损坏项");
+    await adder.getByRole("button", { name: "重新选择" }).click();
+    await page.waitForFunction(() => window.__hubTest.state.listeners.get("json-import-drop")?.size === 1);
+    await page.evaluate(() => {
+      const {state} = window.__hubTest;
+      for (const cb of state.listeners.get("json-import-drop")) cb({payload:state.jsonOwner});
+    });
+    await adder.getByText("已保存相同授权").waitFor();
+    await adder.getByRole("checkbox", { name: "导入第 5 份" }).uncheck();
+    check(await page.evaluate(() => window.__hubTest.state.jsonRead.at(-1) === "drop"), "原生拖拽和文件选择复用预览");
+    if (process.env.HUB_PREVIEW) await page.screenshot({path: process.env.HUB_PREVIEW + "/review.png"});
+    await adder.getByRole("button", {name:"确认导入"}).click();
+    await adder.getByText("已导入 1 · 跳过 2 · 失败 2").waitFor();
+    check(await page.evaluate(() => window.__hubTest.state.jsonConfirmed.join() === "0,3"), "仅确认已勾选备份，单项失败不回滚已导入账号");
+    await adder.getByRole("button", {name:"重试失败项"}).click();
+    await adder.getByText("已导入 2 · 跳过 2 · 失败 1").waitFor();
+    await adder.getByRole("button", {name:"完成"}).click();
+    await settled(4);
+    check(await page.evaluate(() => {
+      const {state,a} = window.__hubTest;
+      return state.active === a && state.jsonConfirmed.join() === "0,3,3" && state.currentQueries === 1 && state.savedQueries === 1;
+    }) && (await row("备份账号 file-c").locator(".quota-heading strong").first().innerText()) === "40%", "只重试网络失败项，成功直接显示验证额度，不切换或重查旧账号");
+    await page.goto(`${base}/?scenario=stop-import`);
+    await settled();
+    await chooseAdd();
+    await chooseJson();
+    await pickFiles.click();
+    await adder.getByRole("button", { name: "确认导入" }).click();
+    await page.waitForFunction(() => !!window.__hubTest.state.continueImport);
+    await adder.getByRole("button", { name: "停止后续导入" }).click();
+    await page.keyboard.press("Escape");
+    check(await adder.isVisible(), "验证中不因 Esc 中断临时文件清理");
+    await page.evaluate(() => window.__hubTest.state.continueImport());
+    await adder.getByText("已导入 1 · 跳过 3 · 失败 1").waitFor();
+    await adder.getByRole("button", { name: "完成" }).click();
+    check(await page.evaluate(() => window.__hubTest.state.jsonConfirmed.join() === "0"), "批次可在当前账号导入后安全停止");
+    await page.setViewportSize({ width: 1120, height: 760 });
+    await page.goto(`${base}/?scenario=current-import`);
+    await settled();
+    await chooseAdd();
+    await adder.getByRole("button", {name:/导入当前账号/}).click();
+    await settled(3);
+    check(await page.evaluate(() => window.__hubTest.state.updated === "outside-account"), "新入口可导入尚未保存的当前账号");
+
     await page.goto(`${base}/?scenario=manual-login`);
     await settled();
     const add = page.getByRole("button", { name: "添加账号", exact: true });
@@ -548,7 +661,11 @@ try {
     const copyLogin = login.getByRole("button", { name: "复制登录链接" });
     const environment = page.getByLabel("登录环境", { exact: true });
     const loginBrowser = page.getByLabel("登录浏览器", { exact: true });
-    await add.click();
+    const openWebLogin = async () => {
+      await add.click();
+      await page.getByRole("button", { name: /官方网页登录/ }).click();
+    };
+    await openWebLogin();
     await page.waitForFunction(() => window.__hubTest.state.loginRequest);
     const firstId = await page.evaluate(() => window.__hubTest.state.loginRequest);
     check(
@@ -618,7 +735,7 @@ try {
     await closePanel();
     await page.reload();
     await settled();
-    await add.click();
+    await openWebLogin();
     await page.waitForFunction(() => window.__hubTest.state.loginRequest);
     check(
       (await loginBrowser.inputValue()) === "edge" &&
@@ -638,7 +755,7 @@ try {
     for (const scenario of ["cancel-login", "cancel-reauth"]) {
       await page.goto(`${base}/?scenario=${scenario}`);
       await settled();
-      if (scenario === "cancel-login") await page.getByRole("button", { name: "添加账号" }).click();
+      if (scenario === "cancel-login") await openWebLogin();
       else {
         await row("测试账号 A").getByRole("button", { name: "测试账号 A 更多操作" }).click();
         await row("测试账号 A")
@@ -666,7 +783,7 @@ try {
 
     await page.goto(`${base}/?scenario=saving-login`);
     await settled();
-    await page.getByRole("button", { name: "添加账号" }).click();
+    await openWebLogin();
     await page.waitForFunction(() =>
       document.querySelector(".login-status")?.textContent.includes("正在安全保存账号"),
     );
