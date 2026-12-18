@@ -196,7 +196,13 @@ fn failed_validation_and_external_login_cannot_commit() {
         let main = tempfile::tempdir().unwrap();
         let home = main.path().to_str().unwrap();
         let incoming = example("other");
-        for (message, retry) in [("网络异常 private", true), ("登录失效 private", false)] {
+        for (message, retry) in [
+            ("网络异常 private", true),
+            ("授权待核验 private", true),
+            ("请求过于频繁 private", true),
+            ("服务暂时不可用 private", true),
+            ("登录失效 private", false),
+        ] {
             let result = install(data.path(), home, &incoming, |_| async {
                 Err(message.into())
             })

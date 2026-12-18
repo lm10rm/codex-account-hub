@@ -142,6 +142,7 @@ impl Default for OperationState {
 #[serde(rename_all = "camelCase")]
 struct SwitchOutcome {
     account: SavedAccount,
+    cleanup_pending: bool,
     restart_requested: bool,
     restart_succeeded: bool,
     codex_was_running: bool,
@@ -151,9 +152,24 @@ struct SwitchOutcome {
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ReauthorizationOutcome {
+struct LoginOutcome {
     account: SavedAccount,
     current_auth_updated: bool,
+    cleanup_pending: bool,
+}
+
+fn finish_login(
+    operation: Result<LoginOutcome, String>,
+    cleanup: Result<(), String>,
+) -> Result<LoginOutcome, String> {
+    match operation {
+        Ok(mut saved) => {
+            saved.cleanup_pending |= cleanup.is_err();
+            Ok(saved)
+        }
+        Err(error) if cleanup.is_err() => Err(format!("{error}；临时文件未清理，请先检查并恢复")),
+        Err(error) => Err(error),
+    }
 }
 
 #[derive(Debug, PartialEq, serde::Serialize)]
@@ -235,9 +251,11 @@ struct RestartResult {
 #[tauri::command]
 async fn restart_codex(
     force: bool,
+    app: tauri::AppHandle,
     operation_state: tauri::State<'_, OperationState>,
 ) -> Result<RestartResult, String> {
     let _guard = operation_state.gate.write().await;
+    recovery::ensure_no_pending(&app.path().app_data_dir().map_err(|e| e.to_string())?)?;
     compatibility::writable(&runtime::codex_home()?)?;
     let closed = match operation_state
         .close_desktop(codex_desktop::Action::Restart, force)
@@ -279,6 +297,7 @@ struct UsageQueryError {
     code: &'static str,
     message: String,
     reauth_required: bool,
+    needs_recovery: bool,
 }
 
 impl From<String> for UsageQueryError {
@@ -307,17 +326,13 @@ impl From<String> for UsageQueryError {
         {
             ("local_io", false)
         } else if [
-            "unauthorized",
             "not logged in",
-            "authentication failed",
-            "authentication required",
             "invalid_grant",
             "token_revoked",
             "refresh_token_reused",
             "refresh_token_expired",
             "refresh_token_invalidated",
-            "token expired",
-            "access token",
+            "不包含 chatgpt access token",
             "登录失效",
             "未登录",
         ]
@@ -325,6 +340,8 @@ impl From<String> for UsageQueryError {
         .any(|keyword| normalized.contains(keyword))
         {
             ("authentication_required", true)
+        } else if normalized.contains("授权待核验") {
+            ("authentication_unverified", false)
         } else if normalized.contains("过于频繁") {
             ("rate_limited", false)
         } else if normalized.contains("服务暂时不可用") {
@@ -353,6 +370,7 @@ impl From<String> for UsageQueryError {
             code,
             message,
             reauth_required,
+            needs_recovery: false,
         }
     }
 }
@@ -514,6 +532,8 @@ async fn query_current_usage(
     let _guard = operation_state.gate.read().await;
     let runtime = discover_runtime().await?;
     compatibility::writable(&runtime.codex_home)?;
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    recovery::ensure_no_pending(&data_dir)?;
     let before =
         vault::read_optional_auth(&runtime.codex_home)?.ok_or_else(|| "当前未登录".to_string())?;
     let current = vault::auth_identity(&before)?;
@@ -547,15 +567,10 @@ async fn query_current_usage(
         result.as_ref().err(),
     );
     let snapshot = result?;
-    if let Ok(data_dir) = app.path().app_data_dir() {
-        if vault::sync_rotation(&data_dir, &runtime.codex_home, &before, &after) == Ok(true) {
-            history.event(Some(&current), "同步授权", "同一登录已自动更新");
-        }
-        let _ = usage_cache
-            .store(&data_dir, snapshot.account_id.clone(), snapshot.clone())
-            .await;
+    if vault::sync_rotation(&data_dir, &runtime.codex_home, &before, &after) == Ok(true) {
+        history.event(Some(&current), "同步授权", "同一登录已自动更新");
     }
-    Ok(snapshot)
+    Ok(usage_cache.store(&data_dir, current, snapshot).await?)
 }
 
 #[tauri::command]
@@ -595,6 +610,9 @@ async fn list_saved_accounts(
     let mut sync_needed = false;
     for account in &mut accounts {
         account.is_active = active_id.as_deref() == Some(account.id.as_str());
+        if !account.identity_pending {
+            account.vault_issue = vault::check_storage(&data_dir, account).err();
+        }
         if account.is_active {
             if let Some(auth) = current.as_deref() {
                 sync_needed = vault::needs_sync(&data_dir, &account.id, auth);
@@ -631,6 +649,8 @@ async fn import_current_account(
     let runtime = discover_runtime().await?;
     compatibility::writable(&runtime.codex_home)?;
     let history = app.state::<diagnostics::History>();
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    recovery::ensure_no_pending(&data_dir)?;
     let before = vault::read_optional_auth(&runtime.codex_home)?.ok_or("当前未登录")?;
     let id = vault::auth_identity(&before)?;
     if expected_id.as_ref() != Some(&id)
@@ -659,10 +679,6 @@ async fn import_current_account(
         return Err("当前登录已变化，请重新导入".into());
     }
     let account = verified.account;
-    let data_dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|error| error.to_string())?;
     recovery::ensure_no_pending(&data_dir)?;
     let saved = vault::import_current(&data_dir, &runtime.codex_home, account, label)?;
     history.query(&id, "导入校验", Some(&after), None);
@@ -712,10 +728,7 @@ async fn query_saved_usage(
     {
         return Err("查询期间账号已变化，请重新刷新".to_string().into());
     }
-    let _ = usage_cache
-        .store(&data_dir, account_id, snapshot.clone())
-        .await;
-    Ok(snapshot)
+    Ok(usage_cache.store(&data_dir, account_id, snapshot).await?)
 }
 
 #[tauri::command]
@@ -726,7 +739,7 @@ async fn add_account_with_login(
     auto_close: Option<bool>,
     login_state: tauri::State<'_, Arc<login::LoginState>>,
     request_id: String,
-) -> Result<SavedAccount, String> {
+) -> Result<LoginOutcome, String> {
     let session = login_state.begin(request_id.clone())?;
     login_phase(&app, &session, "queued")?;
     let _guard = session.wait(operation_state.gate.write()).await?;
@@ -764,7 +777,11 @@ async fn add_account_with_login(
             return Err("验证期间登录发生变化".into());
         }
         vault::ensure_new_login(&data_dir, &runtime.codex_home, &id)?;
-        vault::import_current(&data_dir, home_text, account.account, label)
+        Ok(LoginOutcome {
+            account: vault::import_current(&data_dir, home_text, account.account, label)?,
+            current_auth_updated: false,
+            cleanup_pending: false,
+        })
     }
     .await;
     account_ops::finish(
@@ -775,11 +792,20 @@ async fn add_account_with_login(
     let cleanup = recovery::cleanup_login(&login_home).await;
 
     let history = app.state::<diagnostics::History>();
-    match &operation {
-        Ok(account) => history.event(Some(&account.id), "添加账号", "已保存独立登录"),
+    let result = finish_login(operation, cleanup);
+    match &result {
+        Ok(saved) => history.event(
+            Some(&saved.account.id),
+            "添加账号",
+            if saved.cleanup_pending {
+                "已保存独立登录，清理待处理"
+            } else {
+                "已保存独立登录"
+            },
+        ),
         Err(_) => history.event(None, "添加账号", "已取消或未完成"),
     }
-    combine_operation_and_cleanup(operation, cleanup)
+    result
 }
 
 #[tauri::command]
@@ -790,7 +816,7 @@ async fn reauthorize_account(
     auto_close: Option<bool>,
     login_state: tauri::State<'_, Arc<login::LoginState>>,
     request_id: String,
-) -> Result<ReauthorizationOutcome, String> {
+) -> Result<LoginOutcome, String> {
     let session = login_state.begin(request_id.clone())?;
     login_phase(&app, &session, "queued")?;
     let _guard = session.wait(operation_state.gate.write()).await?;
@@ -828,18 +854,14 @@ async fn reauthorize_account(
             .await??;
         recovery::ensure_idle(&login_home)?;
         login_phase(&app, &session, "saving")?;
-        let (account, current_auth_updated) = vault::complete_reauthorization(
+        vault::complete_reauthorization(
             &data_dir,
             &runtime.codex_home,
             &login_home,
             &account_id,
             account.account,
             expected.as_deref(),
-        )?;
-        Ok(ReauthorizationOutcome {
-            account,
-            current_auth_updated,
-        })
+        )
     }
     .await;
     account_ops::finish(
@@ -848,16 +870,17 @@ async fn reauthorize_account(
         auto_close.unwrap_or(true) || operation.is_err(),
     );
     let cleanup = recovery::cleanup_login(&login_home).await;
+    let result = finish_login(operation, cleanup);
     app.state::<diagnostics::History>().event(
         Some(&account_id),
         "重新授权",
-        if operation.is_ok() {
-            "已保存新授权"
-        } else {
-            "已取消或未完成"
+        match &result {
+            Ok(saved) if saved.cleanup_pending => "已保存新授权，清理待处理",
+            Ok(_) => "已保存新授权",
+            Err(_) => "已取消或未完成",
         },
     );
-    combine_operation_and_cleanup(operation, cleanup)
+    result
 }
 
 #[tauri::command]
@@ -883,7 +906,7 @@ async fn delete_saved_account(
     operation_state: tauri::State<'_, OperationState>,
     usage_cache: tauri::State<'_, UsageCache>,
     account_id: String,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let _guard = operation_state.gate.write().await;
     let runtime = discover_runtime().await?;
     compatibility::writable(&runtime.codex_home)?;
@@ -897,12 +920,20 @@ async fn delete_saved_account(
         .as_deref()
         .map(vault::auth_identity)
         .transpose()?;
-    vault::delete_account(&data_dir, &account_id, current_id.as_deref())?;
+    let staged = vault::delete_account(&data_dir, &account_id, current_id.as_deref())?;
     app.state::<diagnostics::History>().forget(&account_id);
-    app.state::<subscription::Subscriptions>()
+    let subscription = app
+        .state::<subscription::Subscriptions>()
         .remove(&data_dir, &account_id);
-    let _ = usage_cache.remove(&data_dir, &account_id).await;
-    Ok(())
+    let usage = usage_cache.remove(&data_dir, &account_id).await;
+    let mut warnings = Vec::new();
+    if staged {
+        warnings.push("删除暂存文件仍在保险库中，已保留供核对");
+    }
+    if subscription.is_err() || usage.is_err() {
+        warnings.push("本机缓存未完全清理");
+    }
+    Ok((!warnings.is_empty()).then(|| warnings.join("。")))
 }
 
 #[tauri::command]
@@ -964,6 +995,7 @@ async fn switch_saved_account(
     } else {
         query_isolated(&history, &runtime, &data_dir, &account_id, false)
             .await
+            .map_err(|error| error.message)
             .and_then(|snapshot| {
                 if snapshot.account_id == account_id {
                     Ok(())
@@ -1022,18 +1054,33 @@ async fn switch_saved_account(
         }
         return Err(error);
     }
+    let cleanup_pending = result?;
     history.event(
         Some(&account.id),
         "切换账号",
-        if offline {
+        if cleanup_pending {
+            "已切换，恢复记录待清理"
+        } else if offline {
             "本机切换，未在线验证"
         } else {
             "已验证并切换"
         },
     );
+    if cleanup_pending {
+        return Ok(SwitchOutcome {
+            account,
+            cleanup_pending,
+            restart_requested: restart_codex,
+            restart_succeeded: false,
+            codex_was_running: closed.as_ref().is_some_and(|c| c.was_running()),
+            processes_closed: closed.as_ref().map_or(0, |c| c.count()),
+            restart_warning: Some("请先检查并恢复，再启动 Codex。".into()),
+        });
+    }
     let Some(closed) = closed else {
         return Ok(SwitchOutcome {
             account,
+            cleanup_pending,
             restart_requested: false,
             restart_succeeded: false,
             codex_was_running: false,
@@ -1048,6 +1095,7 @@ async fn switch_saved_account(
         .unwrap_or_else(|_| Err("桌面端启动任务异常，请重试启动".into()));
     Ok(SwitchOutcome {
         account,
+        cleanup_pending,
         restart_requested: true,
         restart_succeeded: restart_result.is_ok(),
         codex_was_running: was_running,
@@ -1062,23 +1110,29 @@ async fn query_isolated(
     data_dir: &std::path::Path,
     account_id: &str,
     background: bool,
-) -> Result<UsageSnapshot, String> {
+) -> Result<UsageSnapshot, UsageQueryError> {
     if background
         && history.has_marker(account_id)
         && history.denied(account_id, &vault::load_saved_auth(data_dir, account_id)?)
     {
-        return Err("登录失效，已暂停自动刷新，请重新授权".into());
+        return Err("登录失效，已暂停自动刷新，请重新授权".to_string().into());
     }
     let home = vault::prepare_isolated_home(data_dir, account_id)?;
-    let path = home.to_str().ok_or("隔离运行目录不是有效路径")?;
+    let path = home
+        .to_str()
+        .ok_or_else(|| "隔离运行目录不是有效路径".to_string())?;
     // Preparing the isolated home can recover a rotation interrupted on a previous run.
     let auth = vault::read_optional_auth(path).ok().flatten();
     let result = app_server::query_usage_owned(&runtime.codex_path, path, true, background).await;
     let cleanup = vault::finish_isolated_home(data_dir, account_id, &home)
         .and_then(|_| recovery::cleanup_codex_temps(&home).map(|_| ()));
-    let outcome = combine_operation_and_cleanup(result, cleanup);
-    let error = outcome.as_ref().err().cloned().map(UsageQueryError::from);
-    history.query(account_id, "已保存账号", auth.as_deref(), error.as_ref());
+    let outcome = finish_query(result, cleanup);
+    history.query(
+        account_id,
+        "已保存账号",
+        auth.as_deref(),
+        outcome.as_ref().err(),
+    );
     outcome
 }
 
@@ -1096,17 +1150,26 @@ fn create_login_home(data_dir: &std::path::Path) -> Result<std::path::PathBuf, S
     Ok(login_home)
 }
 
-fn combine_operation_and_cleanup<T>(
-    operation: Result<T, String>,
+// Isolated verification cannot authorize a switch until writeback finishes.
+// Classify the RPC independently so a cleanup failure never changes a pause.
+fn finish_query(
+    result: Result<UsageSnapshot, String>,
     cleanup: Result<(), String>,
-) -> Result<T, String> {
-    match (operation, cleanup) {
-        (Ok(value), Ok(())) => Ok(value),
-        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
-        (Err(operation_error), Err(cleanup_error)) => {
-            Err(format!("{operation_error}；{cleanup_error}"))
-        }
+) -> Result<UsageSnapshot, UsageQueryError> {
+    let result = result.map_err(UsageQueryError::from);
+    if cleanup.is_ok() {
+        return result;
     }
+    let (code, message, reauth_required) = match result {
+        Ok(_) => ("local_io", "额度已读取".to_string(), false),
+        Err(error) => (error.code, error.message, error.reauth_required),
+    };
+    Err(UsageQueryError {
+        code,
+        message: format!("{message}；隔离授权回写或清理未完成，请检查并恢复"),
+        reauth_required,
+        needs_recovery: true,
+    })
 }
 
 fn show_main_window(app: &tauri::AppHandle) {
@@ -1298,6 +1361,59 @@ pub fn run() {
 #[cfg(test)]
 mod query_error_tests {
     use super::*;
+
+    #[test]
+    fn isolated_query_needs_successful_writeback_before_switching() {
+        let snapshot = quota::to_snapshot(
+            &serde_json::Value::Null,
+            &serde_json::json!({"ordinaryUsageAllowed":false}),
+        );
+        assert!(finish_query(Ok(snapshot.clone()), Ok(())).is_ok());
+        let error = finish_query(Ok(snapshot), Err("private".into())).unwrap_err();
+        assert!(error.needs_recovery && !error.reauth_required);
+        assert_eq!(error.code, "local_io");
+        assert!(error.message.contains("额度已读取") && !error.message.contains("private"));
+    }
+
+    #[test]
+    fn login_commit_and_cleanup_have_independent_results() {
+        let saved = |current_auth_updated, cleanup_pending| LoginOutcome {
+            account: serde_json::from_value(serde_json::json!({
+                "id":"fixture", "label":"test", "importedAt":1
+            }))
+            .unwrap(),
+            current_auth_updated,
+            cleanup_pending,
+        };
+        for updated in [false, true] {
+            for cleanup in [Ok(()), Err("private".to_string())] {
+                let pending = cleanup.is_err();
+                let result = finish_login(Ok(saved(updated, false)), cleanup).unwrap();
+                let wire = serde_json::to_value(result).unwrap();
+                assert_eq!(wire["account"]["id"], "fixture");
+                assert_eq!(wire["currentAuthUpdated"], updated);
+                assert_eq!(wire["cleanupPending"], pending);
+                assert!(!wire.to_string().contains("private"));
+            }
+        }
+        assert!(
+            finish_login(Ok(saved(true, true)), Ok(()))
+                .unwrap()
+                .cleanup_pending
+        );
+        assert_eq!(
+            finish_login(Err("登录已取消".into()), Ok(()))
+                .err()
+                .unwrap(),
+            "登录已取消"
+        );
+        let error = finish_login(Err("未保存".into()), Err("private".into()))
+            .err()
+            .unwrap();
+        assert!(
+            error.contains("未保存") && error.contains("检查并恢复") && !error.contains("private")
+        );
+    }
 
     #[test]
     fn switch_errors_route_desktop_failures_separately_from_actual_leftovers() {

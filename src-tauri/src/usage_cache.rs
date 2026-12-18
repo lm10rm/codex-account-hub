@@ -49,20 +49,24 @@ impl UsageCache {
         &self,
         data_dir: &Path,
         account_id: String,
-        snapshot: UsageSnapshot,
-    ) -> Result<(), String> {
+        mut snapshot: UsageSnapshot,
+    ) -> Result<UsageSnapshot, String> {
         if snapshot.account_id != account_id {
             return Err("额度快照与账号不一致，已拒绝缓存".into());
         }
         let mut state = self.0.lock().await;
-        if state
-            .snapshots
-            .get(&account_id)
-            .is_some_and(|current| current.captured_at > snapshot.captured_at)
-        {
-            return Ok(());
+        if let Some(current) = state.snapshots.get(&account_id) {
+            if current.captured_at > snapshot.captured_at {
+                return Ok(snapshot);
+            }
+            if snapshot.reset_credits_skipped && current.reset_credits_available.is_some() {
+                snapshot.reset_credits_available = current.reset_credits_available;
+                snapshot.reset_credits_checked_at = current
+                    .reset_credits_checked_at
+                    .or(Some(current.captured_at));
+            }
         }
-        state.snapshots.insert(account_id, snapshot);
+        state.snapshots.insert(account_id, snapshot.clone());
         state.dirty = true;
         if !state.scheduled {
             state.scheduled = true;
@@ -76,7 +80,7 @@ impl UsageCache {
                 let _ = state.persist(&dir);
             });
         }
-        Ok(())
+        Ok(snapshot)
     }
 
     pub async fn flush(&self, dir: &Path) -> Result<(), String> {
@@ -229,6 +233,8 @@ mod tests {
             secondary: None,
             rate_limit_reached_type: None,
             reset_credits_available: Some(2),
+            reset_credits_skipped: false,
+            reset_credits_checked_at: None,
             groups: vec![],
             ordinary_usage_allowed: None,
             user_verified: false,
@@ -274,6 +280,56 @@ mod tests {
     }
 
     #[test]
+    fn lightweight_queries_keep_only_this_accounts_last_confirmed_credits() {
+        tauri::async_runtime::block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = UsageCache::load(dir.path());
+            let id = snapshot(10).account_id;
+            cache
+                .store(dir.path(), id.clone(), snapshot(10))
+                .await
+                .unwrap();
+            let mut light = snapshot(20);
+            light.reset_credits_available = None;
+            light.reset_credits_skipped = true;
+            for t in [20, 30] {
+                light.captured_at = t;
+                let s = cache
+                    .store(dir.path(), id.clone(), light.clone())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    (s.reset_credits_available, s.reset_credits_checked_at),
+                    (Some(2), Some(10))
+                );
+            }
+            cache.flush(dir.path()).await.unwrap();
+            assert_eq!(
+                read_cache(dir.path()).unwrap()[&id].reset_credits_checked_at,
+                Some(10)
+            );
+            light.account_id = "other".into();
+            assert_eq!(
+                cache
+                    .store(dir.path(), "other".into(), light)
+                    .await
+                    .unwrap()
+                    .reset_credits_available,
+                None
+            );
+            for value in [Some(0), None] {
+                let mut full = snapshot(40);
+                full.reset_credits_available = value;
+                let s = cache.store(dir.path(), id.clone(), full).await.unwrap();
+                assert_eq!(
+                    (s.reset_credits_available, s.reset_credits_checked_at),
+                    (value, None)
+                );
+            }
+        });
+    }
+
+    #[test]
     fn batches_results_and_does_not_resurrect_deleted_entries() {
         tauri::async_runtime::block_on(async {
             let dir = tempfile::tempdir().unwrap();
@@ -311,7 +367,14 @@ mod tests {
         let dir = test_dir("identity-migration");
         fs::create_dir_all(&dir).unwrap();
         let mut legacy = serde_json::to_value(snapshot(42)).unwrap();
-        legacy.as_object_mut().unwrap().remove("accountId");
+        for field in [
+            "accountId",
+            "groups",
+            "resetCreditsCheckedAt",
+            "resetCreditsSkipped",
+        ] {
+            legacy.as_object_mut().unwrap().remove(field);
+        }
         fs::write(cache_path(&dir), serde_json::to_vec(&serde_json::json!({
             "version": 1,
             "snapshots": { "aaaaaaaaaaaaaaaaaaaaaaaa": legacy, "bbbbbbbbbbbbbbbbbbbbbbbb": snapshot(43) }

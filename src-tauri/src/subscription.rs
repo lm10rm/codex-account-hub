@@ -197,8 +197,8 @@ impl Subscriptions {
         vault::atomic_write(&dir.join(CACHE), &vault::protect(&bytes)?)
     }
 
-    pub(crate) fn remove(&self, dir: &Path, id: &str) {
-        let _ = self.update(dir, id, None);
+    pub(crate) fn remove(&self, dir: &Path, id: &str) -> Result<(), String> {
+        self.update(dir, id, None)
     }
 }
 
@@ -368,7 +368,7 @@ mod tests {
         assert!(!String::from_utf8_lossy(&encrypted).contains(&id.key));
         let loaded = Subscriptions::load(path);
         assert_eq!(loaded.records.lock().unwrap()[&id.key].until, 1735689600);
-        loaded.remove(path, &id.key);
+        loaded.remove(path, &id.key).unwrap();
         assert!(Subscriptions::load(path).records.lock().unwrap().is_empty());
         fs::write(path.join(CACHE), b"not a cache").unwrap();
         assert!(Subscriptions::load(path).records.lock().unwrap().is_empty());

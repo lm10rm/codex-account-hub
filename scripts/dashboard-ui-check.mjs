@@ -39,6 +39,10 @@ export const accounts = [
   { id: a, label: '测试账号 A', email: 'a***@example.com', planType: 'plus', importedAt: 1 },
   { id: b, label: '测试账号 B', email: 'b***@example.com', planType: 'plus', importedAt: 1 },
 ];
+if (scenario === "same-name") {
+  Object.assign(accounts[1], {id:'b'.repeat(18)+'aaaaaa',label:accounts[0].label,email:accounts[0].email});
+}
+if (scenario === "vault-issue") accounts[1].vaultIssue = "保险库加密文件缺失，请核对备份";
 export function snapshot(id, old = false) {
   const now = Math.floor(Date.now()/1000);
   const subscription = scenario && scenario !== 'online-subscription' ? null :
@@ -71,12 +75,12 @@ export async function invoke(command, args = {}) {
       return true;
     case 'add_account_with_login':
       await login(args);
-      if (scenario === 'saving-login') {
+      if (scenario === 'saving-login' || scenario === 'cleanup-login') {
         const added = { ...accounts[1], label:'测试账号 C', email:'c***@example.com', id:'cccccccccccccccccccccccc' };
         accounts.push(added);
-        return added;
+        return {account:added, currentAuthUpdated:false, cleanupPending:scenario === 'cleanup-login'};
       }
-      return accounts[0];
+      return {account:accounts[0], currentAuthUpdated:false, cleanupPending:false};
     case 'begin_json_import': state.jsonOwner = args.requestId; return;
     case 'close_json_import':
       if (state.jsonOwner === args.requestId) state.jsonOwner = null;
@@ -97,6 +101,7 @@ export async function invoke(command, args = {}) {
       };
     }
     case 'confirm_json_import': {
+      if (args.index === state.expiredIndex) throw '预览已失效，请重新选择文件或粘贴';
       if (args.requestId !== state.jsonOwner || args.revision !== state.jsonRevision || ![0,3].includes(args.index))
         throw '错误的导入目标';
       if (scenario === "stop-import" && args.index === 0) await new Promise(resolve => { state.continueImport = resolve; });
@@ -107,6 +112,10 @@ export async function invoke(command, args = {}) {
       accounts.push({ ...accounts[0], id, label:'备份账号 ' + id, email:'c***@example.test' });
       return { status:'imported', message:'已导入', retryable:false, usage:snapshot(id) };
     }
+    case 'delete_saved_account':
+      if (args.accountId === state.active || args.accountId !== accounts[1].id) throw "错误的删除目标";
+      accounts.pop();
+      return "本机缓存未完全清理";
     case 'import_current_account':
       if (scenario === 'current-import')
         accounts.push({ ...accounts[0], id:state.active, label:'当前导入' });
@@ -128,7 +137,7 @@ export async function invoke(command, args = {}) {
     case 'copy_login_url': state.copies.push(args); return;
     case 'get_diagnostics':
       state.diagnosticReads++;
-      return { version: '1.3.0', cli: 'fixture-cli', events: [
+      return { version: '1.3.1', cli: 'fixture-cli', events: [
         { at: Math.floor(Date.now() / 1000), account: '账号 …f0ab12', action: '额度查询', detail: 'account/read · TOKEN_REVOKED' },
       ] };
     case 'export_diagnostics': return 'downloads/test-diagnostics.json';
@@ -171,14 +180,26 @@ export async function invoke(command, args = {}) {
           {id:'codex',primary:snap.primary,secondary:null},
           {id:'special',name:'模型专属',model:'example-model',secondary:{...snap.primary,remainingPercent:0,windowDurationMins:10080},reason:'rate_limit_reached'},
         ];
+        if (state.modelOnly) {
+          snap.groups.shift();
+          snap.resetCreditsSkipped = true;
+          snap.resetCreditsCheckedAt = snap.capturedAt - 600;
+        }
         return snap;
       }
       return snapshot(state.active);
     case 'query_saved_usage':
       state.savedQueries++; state.savedBackground=args.background;
       state.savedIds.push(args.accountId);
+      if (scenario === 'cleanup-query' && !state.recoveryCalls)
+        throw {code:'local_io',message:'额度已读取，隔离授权回写或清理未完成',needsRecovery:true};
       if (scenario === 'paused') state.pausedIds = [];
       await new Promise(resolve => setTimeout(resolve, 50));
+      if (scenario === 'same-name') {
+        const usage = snapshot(args.accountId);
+        usage.account.workspaceName = '研发空间乙';
+        return usage;
+      }
       return snapshot(state.mismatch ? accounts[0].id : args.accountId);
     case 'reauthorize_account':
       if (scenario === 'cancel-reauth') await login(args);
@@ -190,7 +211,8 @@ export async function invoke(command, args = {}) {
         state.pendingLogin = null;
       }
       state.failure = null;
-      return { account: accounts.find(a => a.id === args.accountId), currentAuthUpdated: args.accountId === state.active };
+      state.reauthCount = (state.reauthCount || 0) + 1;
+      return { account: accounts.find(a => a.id === args.accountId), currentAuthUpdated: args.accountId === state.active, cleanupPending:scenario === 'cleanup-reauth' };
     case 'switch_saved_account':
       state.switchCalls++;
       state.force = args.force; state.offline = args.offline;
@@ -207,7 +229,8 @@ export async function invoke(command, args = {}) {
       state.active = args.accountId; state.failure = null;
       return {
         account: accounts.find(a => a.id === args.accountId),
-        restartRequested: args.restartCodex, restartSucceeded: args.restartCodex && scenario !== 'restart-failure',
+        cleanupPending: scenario === 'cleanup-switch',
+        restartRequested: args.restartCodex, restartSucceeded: args.restartCodex && !['restart-failure','cleanup-switch'].includes(scenario),
         codexWasRunning: args.restartCodex, processesClosed: args.restartCodex ? 2 : 0,
         restartWarning: scenario === 'restart-failure' ? '未检测到 Codex 启动' : null,
       };
@@ -273,6 +296,7 @@ try {
   const base = `http://127.0.0.1:${server.address().port}`;
   browser = await chromium.launch({ channel: process.env.TEST_BROWSER_CHANNEL || "msedge", headless: true });
   const page = await browser.newPage({ viewport: { width: 1120, height: 760 } });
+  await page.route("**/*", route => route.request().url().startsWith(base + "/") ? route.continue() : route.abort());
   let updates = 0;
   await page.route("https://api.github.com/repos/lm10rm/codex-account-hub/releases/latest", async (route) => {
     updates++;
@@ -383,6 +407,11 @@ try {
     ),
     "紧凑视图适应最小宽度",
   );
+  await row("测试账号 B").getByRole("button", {name:"切换并重启"}).click();
+  const hint = page.locator("#dialog-identity");
+  check(await hint.isVisible() && (await hint.innerText()).includes("b***@example.com") &&
+    (await hint.innerText()).includes("…bbbbbb"), "紧凑确认保留目标脱敏邮箱和本地短码");
+  await page.keyboard.press("Escape");
   await page.getByRole("button", { name: /低额度/ }).click();
   check(await page.getByRole("button", { name: "清除筛选" }).isVisible(), "低额度筛选为空可恢复");
   await page.getByRole("button", { name: "清除筛选" }).click();
@@ -576,6 +605,34 @@ try {
       (await row("测试账号 B").locator(".quota-heading strong").first().innerText()) === "40%",
       "错误归属响应不覆盖已有额度",
     );
+    await page.goto(`${base}/?scenario=same-name`);
+    await settled();
+    await page.setViewportSize({width:760,height:600});
+    await page.getByRole("button", {name:"紧凑列表"}).click();
+    await page.locator(".account-row:not(.active) .switch-primary").click();
+    check(await hint.isVisible() && (await hint.innerText()).includes("研发空间乙") &&
+      (await hint.innerText()).includes("…bbaaaaaa") && await page.locator(".account-row.active .identity-hint").isVisible(),
+      "同名同邮箱且短码冲突时，紧凑确认显示工作区和加长短码");
+    await page.keyboard.press("Escape");
+    await page.getByRole("button", {name:"详细视图"}).click();
+    await page.goto(`${base}/?scenario=vault-issue`);
+    await settled();
+    check((await row("测试账号 B").innerText()).includes("加密文件缺失") &&
+      await row("测试账号 B").locator(".menu-trigger").isDisabled() &&
+      await page.evaluate(() => window.__hubTest.state.currentQueries===1 && !window.__hubTest.state.savedQueries),
+      "异常保险库记录停止刷新和写操作，其他账号可用");
+    await page.goto(`${base}/?scenario=cleanup-query`);
+    await settled();
+    await row("测试账号 B").getByRole("button",{name:"检查并恢复"}).click();
+    await settled();
+    check(await page.evaluate(() => window.__hubTest.state.recoveryCalls === 1) &&
+      !(await row("测试账号 B").locator(".account-error").count()), "额度查询回写失败先恢复再刷新");
+    await row("测试账号 B").locator(".menu-trigger").click();
+    await row("测试账号 B").getByRole("button",{name:"删除账号"}).click();
+    await page.getByRole("button",{name:"确认删除"}).click();
+    await settled(1);
+    check((await page.locator(".notice-bar.error").innerText()).includes("已移出账号列表。本机缓存未完全清理"),
+      "删除已提交时移除卡片并明确提示后续缓存清理失败");
     await page.goto(`${base}/?scenario=json-import`);
     await settled();
     await page.setViewportSize({ width: 760, height: 600 });
@@ -631,6 +688,28 @@ try {
       const {state,a} = window.__hubTest;
       return state.active === a && state.jsonConfirmed.join() === "0,3,3" && state.currentQueries === 1 && state.savedQueries === 1;
     }) && (await row("备份账号 file-c").locator(".quota-heading strong").first().innerText()) === "40%", "只重试网络失败项，成功直接显示验证额度，不切换或重查旧账号");
+    for (const expiredIndex of [0,3]) {
+      await page.goto(`${base}/?scenario=expired-import`);
+      await settled();
+      await chooseAdd();
+      await chooseJson();
+      await pickFiles.click();
+      const owner = await page.evaluate(index => {
+        window.__hubTest.state.expiredIndex = index;
+        return window.__hubTest.state.jsonOwner;
+      },expiredIndex);
+      await adder.getByRole("button",{name:"确认导入"}).click();
+      await adder.getByText(/预览已失效/).waitFor();
+      check((await adder.locator(".import-summary").innerText()).includes(expiredIndex ? "已导入 1" : "尚未导入") &&
+        !await adder.getByRole("button",{name:"重试失败项"}).count(), "预览过期后保留已完成结果，不将中断误报为跳过");
+      await adder.getByRole("button",{name:"重新选择"}).click();
+      await page.waitForFunction(old => window.__hubTest.state.jsonOwner && window.__hubTest.state.jsonOwner!==old,owner);
+      await adder.getByRole("button",{name:"粘贴",exact:true}).click();
+      await adder.getByText("剪贴板文本").waitFor();
+      check(await page.evaluate(index => window.__hubTest.state.jsonConfirmed.join()===(index ? "0":""),expiredIndex),
+        "原位重新选择生成新预览，不重放已提交项");
+      await adder.getByRole("button",{name:"取消"}).click();
+    }
     await page.goto(`${base}/?scenario=stop-import`);
     await settled();
     await chooseAdd();
@@ -799,6 +878,28 @@ try {
       return state.currentQueries === 1 && state.savedIds.length === 2 && state.savedIds[0] === b && state.savedIds[1].startsWith("ccc");
     }), "新增账号后只查询该账号，旧账号不参与刷新");
 
+    for (const scenario of ["cleanup-login","cleanup-reauth"]) {
+      await page.goto(`${base}/?scenario=${scenario}`);
+      await settled();
+      if (scenario === "cleanup-login") {
+        await openWebLogin();
+        await page.waitForFunction(() => !!window.__hubTest.state.resolveLogin);
+        await page.evaluate(() => window.__hubTest.state.resolveLogin());
+        await row("测试账号 C").waitFor();
+      } else {
+        await row("测试账号 A").locator(".menu-trigger").click();
+        await row("测试账号 A").getByRole("button",{name:/重新授权/}).click();
+        await page.locator(".restart-status").waitFor();
+      }
+      await page.locator(".recovery-status.error").filter({hasText:/已保存/}).waitFor();
+      await page.getByRole("button",{name:"重试恢复"}).click();
+      await page.waitForFunction(() => window.__hubTest.state.recoveryCalls === 1);
+      await settled(scenario==="cleanup-login" ? 3 : 2);
+      check(await page.evaluate(() => {
+        const s=window.__hubTest.state;
+        return s.loginCalls.length+(s.reauthCount||0)===1 && !s.restartCalls;
+      }), "保存后清理失败仍刷新列表，重试恢复不会重复登录或重启");
+    }
     await page.goto(`${base}/?scenario=startup-recovery`);
     await settled();
     check((await page.locator(".recovery-status").innerText()).includes("请重试恢复"), "启动恢复异常有可操作提示");
@@ -889,6 +990,13 @@ try {
       "桌面端正常退出时一次确认即可完成切换并重启",
     );
 
+    await openSwitch("cleanup-switch");
+    await confirmSwitch.click();
+    await page.locator(".recovery-status.error").filter({hasText:"已切换"}).waitFor();
+    await page.getByRole("button",{name:"重试恢复"}).click();
+    await page.waitForFunction(() => window.__hubTest.state.recoveryCalls===1);
+    check(await page.evaluate(() => window.__hubTest.state.switchCalls===1 && !window.__hubTest.state.restartCalls),
+      "切换已提交但恢复记录未清理时不重复切换或重启");
     await openSwitch("restart-failure");
     await confirmSwitch.click();
     await page.waitForFunction(() =>
@@ -1166,7 +1274,7 @@ try {
   await current.locator("summary").click();
   const detail = await current.locator("details").innerText();
   check(
-    ["example-model", "模型专属", "0%", "已达到使用上限", "1 周额度"].every((x) => detail.includes(x)),
+    ["example-model", "模型专属", "0%", "已达到使用上限", "1 周剩余"].every((x) => detail.includes(x)),
     "附加模型额度、周窗口及受限原因",
   );
   await page.waitForFunction(() => window.__hubTest.state.tray?.quota.includes("70%"));
@@ -1192,6 +1300,17 @@ try {
     await page.getByRole("button", { name: /刷新全部/ }).click();
     await settled();
   };
+  await sync(10.4, true);
+  check((await current.locator(".quota-heading strong").first().innerText()) === "10.4%", "阈值附近显示准确的剩余比例");
+  await page.evaluate(() => { window.__hubTest.state.modelOnly = true; });
+  await sync(5, true);
+  check((await current.innerText()).includes("未提供默认额度") && (await current.innerText()).includes("上次查询") &&
+    await page.evaluate(() => !window.__hubTest.state.notifications.length && window.__hubTest.state.tray.quota.includes("默认额度待同步")),
+    "仅专属组保留展示，托盘和提醒不借用模型比例，重置券注明上次查询");
+  await page.getByRole("button", {name:/低额度/}).click();
+  check(!await current.count(), "专属模型低额度不会进入常规低额筛选");
+  await page.getByRole("button",{name:"清除筛选"}).click();
+  await page.evaluate(() => { window.__hubTest.state.modelOnly = false; });
   await sync(10, true);
   await sync(8, true);
   await sync(0, false);

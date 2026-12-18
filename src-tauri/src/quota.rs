@@ -13,6 +13,9 @@ pub struct UsageSnapshot {
     pub rate_limit_reached_type: Option<String>,
     pub reset_credits_available: Option<u64>,
     #[serde(default)]
+    pub reset_credits_skipped: bool,
+    pub reset_credits_checked_at: Option<u64>,
+    #[serde(default)]
     pub groups: Vec<LimitGroup>,
     pub ordinary_usage_allowed: Option<bool>,
     #[serde(default)]
@@ -60,15 +63,15 @@ pub struct LimitGroup {
     pub secondary: Option<LimitWindow>,
     pub reason: Option<String>,
     pub spend_control_reached: Option<bool>,
+    pub has_credits: Option<bool>,
+    pub unlimited: Option<bool>,
 }
 
 impl UsageSnapshot {
     pub fn validate(&self) -> Result<(), String> {
-        if self
-            .groups
-            .iter()
-            .any(|g| g.primary.is_some() || g.secondary.is_some())
-        {
+        // parse_group keeps only typed quota signals. An empty response or a
+        // reset coupon by itself is not evidence of a usable quota response.
+        if !self.groups.is_empty() || self.ordinary_usage_allowed.is_some() {
             Ok(())
         } else {
             Err("Codex 未返回可识别的额度窗口，已保留上次有效数据".into())
@@ -103,10 +106,14 @@ fn parse_group(raw: &Value, key: &str) -> Option<LimitGroup> {
         reason: meta(&["rateLimitReachedType", "rate_limit_reached_type"]),
         spend_control_reached: field(v, "spendControlReached", "spend_control_reached")
             .and_then(Value::as_bool),
+        has_credits: field(&v["credits"], "hasCredits", "has_credits").and_then(Value::as_bool),
+        unlimited: v["credits"]["unlimited"].as_bool(),
     };
     (result.primary.is_some()
         || result.secondary.is_some()
         || result.reason.is_some()
+        || result.has_credits.is_some()
+        || result.unlimited == Some(true)
         || result.spend_control_reached == Some(true))
     .then_some(result)
 }
@@ -133,6 +140,8 @@ fn groups(usage: &Value) -> Vec<LimitGroup> {
             g.secondary = g.secondary.take().or(old.secondary);
             g.reason = g.reason.take().or(old.reason);
             g.spend_control_reached = g.spend_control_reached.or(old.spend_control_reached);
+            g.has_credits = g.has_credits.or(old.has_credits);
+            g.unlimited = g.unlimited.or(old.unlimited);
         } else {
             groups.insert(0, old);
         }
@@ -172,13 +181,13 @@ pub fn to_snapshot(account_result: &Value, usage_result: &Value) -> UsageSnapsho
             .any(|v| field(v, camel, snake).is_some_and(Value::is_string))
     };
     let groups = groups(usage_result);
-    let first = groups.first();
+    let ordinary = groups.iter().find(|g| g.id == "codex");
     UsageSnapshot {
         account_id: String::new(),
         account,
-        primary: first.and_then(|g| g.primary.clone()),
-        secondary: first.and_then(|g| g.secondary.clone()),
-        rate_limit_reached_type: first.and_then(|g| g.reason.clone()),
+        primary: ordinary.and_then(|g| g.primary.clone()),
+        secondary: ordinary.and_then(|g| g.secondary.clone()),
+        rate_limit_reached_type: ordinary.and_then(|g| g.reason.clone()),
         groups,
         ordinary_usage_allowed: field(
             usage_result,
@@ -188,6 +197,8 @@ pub fn to_snapshot(account_result: &Value, usage_result: &Value) -> UsageSnapsho
         .and_then(Value::as_bool),
         user_verified: reported("userId", "user_id"),
         workspace_verified: reported("accountId", "account_id"),
+        reset_credits_skipped: false,
+        reset_credits_checked_at: None,
         reset_credits_available: field(
             usage_result,
             "rateLimitResetCredits",
@@ -302,16 +313,35 @@ mod tests {
         s.validate().unwrap();
         assert_eq!(s.groups.len(), 2);
         assert!(s.primary.is_none());
-        assert_eq!(s.secondary.unwrap().resets_at, None);
+        assert!(s.secondary.is_none());
+        assert_eq!(s.groups[0].secondary.as_ref().unwrap().resets_at, None);
         assert_eq!(s.groups[1].model.as_deref(), Some("example"));
         assert!(!s.workspace_verified && !s.user_verified);
         assert!(s.ordinary_usage_allowed.is_none());
     }
 
     #[test]
+    fn no_window_signals_never_invent_an_ordinary_percentage() {
+        for value in [
+            json!({"ordinaryUsageAllowed":false}),
+            json!({"rateLimits":{"spendControlReached":true}}),
+            json!({"rateLimits":{"credits":{"hasCredits":true}}}),
+            json!({"rateLimits":{"credits":{"unlimited":true}}}),
+            json!({"rateLimitsByLimitId":{"model":{"primary":{"usedPercent":95},"rateLimitReachedType":"rate_limit_reached"}}}),
+        ] {
+            let snapshot = to_snapshot(&Value::Null, &value);
+            snapshot.validate().unwrap();
+            assert!(snapshot.primary.is_none() && snapshot.secondary.is_none());
+            assert!(snapshot.rate_limit_reached_type.is_none());
+        }
+    }
+
+    #[test]
     fn rejects_empty_or_corrupted_payloads_without_creating_zero_quota() {
         for value in [
             json!({}),
+            json!({"rateLimitResetCredits":{"availableCount":2}}),
+            json!({"rateLimits":{"credits":{"hasCredits":"true"}}}),
             json!({"rateLimits":{"primary":{"usedPercent":-1}}}),
             json!({"rateLimitsByLimitId":{"x":{"secondary":{"usedPercent":"10"}}}}),
         ] {

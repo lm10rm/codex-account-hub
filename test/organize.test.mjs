@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFile } from "node:fs/promises";
 import ts from "typescript";
-const source = await readFile(new URL("../src/organize.ts", import.meta.url), "utf8");
+const dashboard = await readFile(new URL("../src/dashboard-state.ts", import.meta.url), "utf8");
+const helper = ts.transpileModule(dashboard, { compilerOptions: { module: ts.ModuleKind.ESNext } });
+const source = (await readFile(new URL("../src/organize.ts", import.meta.url), "utf8"))
+  .replace("./dashboard-state", "data:text/javascript;base64," + Buffer.from(helper.outputText).toString("base64"));
 const { outputText } = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
 });
@@ -23,7 +26,7 @@ const snap = (at, v) => ({
   accountId: id,
   capturedAt: at,
   account: { workspaceName: "private" },
-  primary: { remainingPercent: v, resetsAt: 200, windowDurationMins: 300 },
+  primary: { remainingPercent: v, resetsAt: at + 200, windowDurationMins: 300 },
 });
 
 test("samples are bounded, never persist names, and reject model-only or reordered readings", () => {
@@ -53,8 +56,29 @@ test("search, group and sorting compose without mutating source accounts", () =>
   assert.deepEqual(organize(accounts, usage, groups, "Work", "PRIVATE", "active"), [accounts[1]]);
   assert.deepEqual(organize(accounts, usage, groups, "", "", "active"), [accounts[0]]);
   for (const order of ["name", "remaining", "reset"])
-    assert.equal(organize(accounts, usage, groups, null, "", order)[0].id, id);
+    assert.equal(organize(accounts, usage, groups, null, "", order, 900_000)[0].id, id);
   assert.equal(accounts[0].id, other);
+});
+
+test("only fresh default windows drive sorting and grouped samples", () => {
+  const now = 5000;
+  const accounts = [other, id].map(id => ({id,label:id}));
+  const live = { ...snap(now, 99), groups: [
+    {id:"model", primary:{remainingPercent:99}},
+    {id:"codex", secondary:{remainingPercent:40, resetsAt:5300}},
+  ] };
+  assert.deepEqual(sample({},live,now)[id][0].values,[null,40]);
+  for (const old of [
+    {snapshot: {...snap(now,95),groups:[{id:"model"}]}},
+    {snapshot: snap(now-3600,98)},
+    {snapshot: snap(now-200,98)},
+    {snapshot: snap(now,98),error:{}},
+    {snapshot: snap(now,98),cached:true},
+  ]) {
+    const usage = {[id]: {snapshot:live}, [other]: old};
+    for (const order of ["remaining","reset"])
+      assert.equal(organize(accounts,usage,{},null,"",order,now*1000)[0].id,id);
+  }
 });
 
 test("update check compares components numerically and rejects untrusted tags", () => {

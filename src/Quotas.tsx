@@ -1,11 +1,12 @@
 import type { LimitGroup, LimitWindow, UsageSnapshot } from "./types";
+import { ordinaryGroup, ordinaryWindows } from "./dashboard-state";
 
 function formatWindow(minutes: number | null) {
-  if (!minutes) return "额度窗口";
-  if (minutes % 10_080 === 0) return `${minutes / 10_080} 周额度`;
-  if (minutes % 1_440 === 0) return `${minutes / 1_440} 天额度`;
-  if (minutes % 60 === 0) return `${minutes / 60} 小时额度`;
-  return `${minutes} 分钟额度`;
+  if (!minutes) return "窗口";
+  if (minutes % 10_080 === 0) return `${minutes / 10_080} 周`;
+  if (minutes % 1_440 === 0) return `${minutes / 1_440} 天`;
+  if (minutes % 60 === 0) return `${minutes / 60} 小时`;
+  return `${minutes} 分钟`;
 }
 
 function formatExactTime(timestamp: number | null) {
@@ -40,7 +41,7 @@ function QuotaBlock({ window, tone, now }: { window: LimitWindow | null; tone: "
   return (
     <section className={`quota-block ${severity}`}>
       <div className="quota-heading">
-        <span>{formatWindow(window?.windowDurationMins ?? null)}</span>
+        <span>{formatWindow(window?.windowDurationMins ?? null)}剩余</span>
         <strong>{remaining === null ? "—" : percentage(remaining)}</strong>
       </div>
       <div className="quota-track" aria-label={`剩余额度 ${remaining ?? "未知"}%`}>
@@ -56,6 +57,10 @@ function QuotaBlock({ window, tone, now }: { window: LimitWindow | null; tone: "
 
 function percentage(value:number) {
   if (value>0 && value<1) return "<1%";
+  if (Math.round(value) === 10) {
+    const rounded = Number(value.toFixed(1));
+    return value > 10 && rounded === 10 ? ">10%" : rounded + "%";
+  }
   return Math.round(value)+"%";
 }
 
@@ -71,10 +76,14 @@ function groupTitle(g:LimitGroup) {
   return g.name || (g.id === "codex" ? "Codex" : g.id);
 }
 
-function Group({group,now,credits,main}:{group:LimitGroup;now:number;credits?:number|null;main:boolean}) {
+function Group({group,now,main}:{group:LimitGroup;now:number;main?:UsageSnapshot}) {
   const {primary,secondary,model,reason,spendControlReached}=group;
   const title = groupTitle(group);
   const single = !primary || !secondary;
+  const credits = main?.resetCreditsAvailable;
+  const lastCheck = main?.resetCreditsCheckedAt;
+  const creditNote = lastCheck ? "上次查询 " + formatExactTime(lastCheck)
+    : main?.resetCreditsSkipped ? "本次未查" : credits == null ? "未提供" : "当前可用";
   return <div className="quota-group">
     {(!main || group.id !== "codex" || group.name || model || reason || spendControlReached) &&
       <div className="group-title">
@@ -86,33 +95,38 @@ function Group({group,now,credits,main}:{group:LimitGroup;now:number;credits?:nu
     <div className={"quota-grid"+(single?" single":"")+(main?"":" extra")}>
       {primary && <QuotaBlock window={primary} tone="primary" now={now}/>}
       {secondary && <QuotaBlock window={secondary} tone="secondary" now={now}/>}
-      {!primary && !secondary && <div className="quota-unavailable">未提供额度窗口</div>}
-      {main && <div className="credits-block"><span>重置券</span><strong>{credits ?? "—"}</strong><small>{credits==null?"未提供":"当前可用"}</small></div>}
+      {!primary && !secondary && <div className="quota-unavailable">
+        {group.unlimited ? "点数不限 · " : group.hasCredits != null ? (group.hasCredits ? "有可用点数 · " : "无可用点数 · ") : ""}
+        未提供额度窗口
+      </div>}
+      {main && <div className="credits-block" title={creditNote}>
+        <span>重置券</span><strong>{credits ?? "—"}</strong><small>{creditNote}</small>
+        {main.resetCreditsSkipped && <span className="credit-source">{lastCheck ? "上次" : "未查"}</span>}
+      </div>}
     </div>
   </div>;
 }
 
 export function Quotas({snapshot,now,loading}:{snapshot:UsageSnapshot|null;now:number;loading:boolean}) {
   if (!snapshot) return <div className="quota-unavailable">{loading?"正在读取额度…":"暂无额度数据"}</div>;
-  const [main,...more] = snapshot.groups?.length ? snapshot.groups : [{
-    id:"codex", primary:snapshot.primary,secondary:snapshot.secondary,reason:snapshot.rateLimitReachedType,
-  }];
+  const ordinary = ordinaryGroup(snapshot);
+  const main = ordinary ?? snapshot.groups![0];
+  const more = snapshot.groups?.filter((g) => g !== main) ?? [];
   return <>
     {snapshot.ordinaryUsageAllowed===false && <p className="quota-reason">服务端报告常规额度暂不可用</p>}
-    <Group group={main} main now={now} credits={snapshot.resetCreditsAvailable} />
+    {!ordinary && <p className="quota-reason">未提供默认额度，以下为专属额度</p>}
+    <Group group={main} main={snapshot} now={now} />
     {more.length>0 && <details className="more-limits">
       <summary><strong>其他额度 · {more.length}</strong><span>{more.map(g=>g.model || groupTitle(g)).join(" / ")}</span></summary>
-      {more.map(group=><Group key={group.id} group={group} now={now} main={false} />)}
+      {more.map(group=><Group key={group.id} group={group} now={now} />)}
     </details>}
   </>;
 }
 
-export function traySummary(snapshot:UsageSnapshot|null, cached:boolean) {
+export function traySummary(snapshot:UsageSnapshot|null, cached:boolean, now:number) {
   if (!snapshot) return "额度待同步";
-  const parts=[snapshot.primary,snapshot.secondary].flatMap(w=>w?.remainingPercent!=null
-    ? [formatWindow(w.windowDurationMins).replace("额度","")+" "+percentage(w.remainingPercent)] : []);
+  const parts=ordinaryWindows(snapshot, now).flatMap(w=>w?.remainingPercent!=null
+    ? [formatWindow(w.windowDurationMins)+" "+percentage(w.remainingPercent)] : []);
   const status=snapshot.ordinaryUsageAllowed===false?"常规额度受限 · ":"";
-  const group=snapshot.groups?.[0];
-  const name=group && group.id!=="codex" ? groupTitle(group)+" " : "";
-  return (cached?"缓存 · ":"")+status+name+(parts.join(" / ") || "未提供额度");
+  return (cached?"缓存 · ":"")+status+(parts.join(" / ") || "默认额度待同步");
 }

@@ -21,6 +21,7 @@ pub struct Report {
     pub messages: Vec<String>,
     pub needs_attention: bool,
     pub restart_suggested: bool,
+    pub vault_only: bool,
 }
 
 // Never follow a junction/symlink while cleaning credentials or restoring a login.
@@ -221,7 +222,10 @@ fn recover_transaction(data_dir: &Path, home: &str, report: &mut Report) -> Resu
         .as_deref()
         .is_some_and(|auth| format!("{:x}", Sha256::digest(auth)) == journal.target_hash)
     {
-        vault::import_current(data_dir, home, None, None)?;
+        // A failed journal cleanup after a successful commit needs no second save.
+        if vault::load_saved_auth(data_dir, &journal.target_id).ok() != current {
+            vault::import_current(data_dir, home, None, None)?;
+        }
         report
             .messages
             .push("上次认证更新已生效，已确认并结束恢复。".into());
@@ -338,12 +342,19 @@ pub fn run(data_dir: &Path, home: Result<String, String>) -> Report {
             messages: vec![error],
             needs_attention: true,
             restart_suggested: false,
+            vault_only: false,
         };
     }
     match vault::migrate(data_dir) {
         Ok(Some(message)) => report.messages.push(message),
         Ok(None) => {}
         Err(error) => errors.push(error),
+    }
+    if errors.is_empty() {
+        if let Err(error) = vault::reconcile(data_dir, &mut report) {
+            errors.push(error);
+        }
+        report.vault_only = report.needs_attention;
     }
     let mut cleaned = 0;
     for (name, runtime) in [("login", false), ("runtime", true)] {
@@ -396,6 +407,7 @@ pub fn run(data_dir: &Path, home: Result<String, String>) -> Report {
             .push(format!("已清理 {cleaned} 份遗留临时认证文件。"));
     }
     report.needs_attention |= !errors.is_empty();
+    report.vault_only &= errors.is_empty() && !has_journal(data_dir).unwrap_or(true);
     report.messages.extend(errors);
     report
 }

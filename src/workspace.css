@@ -510,11 +510,24 @@ button:disabled {
 .identity-hint {
   font-size: 11px;
 }
+.dialog-panel .identity-hint,
+.dialog-panel h2 {
+  overflow-wrap: anywhere;
+}
+.account-title .identity-hint {
+  flex-shrink: 0;
+}
 .notice-bar,
 .account-error,
 .notice-bar button,
 .account-error button {
   font-size: 12px;
+}
+.credit-source {
+  display: none;
+}
+.compact .credit-source {
+  display: block;
 }
 .compact .account-list {
   gap: 7px;
@@ -574,7 +587,6 @@ button:disabled {
 }
 .compact article > .quota-group .quota-time small,
 .compact .credits-block small,
-.compact .identity-hint,
 .compact .account-subtitle > span:last-child {
   display: none;
 }

@@ -183,7 +183,7 @@ function LoginAttempt({
         if (!disposed) request.resolve(result);
       } catch (reason) {
         if (disposed) return;
-        if (errorText(reason) === "登录已取消") request.reject(reason);
+        if (errorText(reason) === "登录已取消" || errorText(reason).includes("检查并恢复")) request.reject(reason);
         else setFailure({ reason });
       }
     }

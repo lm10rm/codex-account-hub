@@ -196,8 +196,8 @@ export function sanitizeRateLimitsResult(result) {
       normalModelSlug:v.normalModelSlug ?? v.normal_model_slug ?? null,
       ...sanitizeRateLimits(v),
     }])),
-    ordinaryUsageAllowed: result?.ordinaryUsageAllowed ?? null,
-    rateLimits: sanitizeRateLimits(result?.rateLimits),
+    ordinaryUsageAllowed: result?.ordinaryUsageAllowed ?? result?.ordinary_usage_allowed ?? null,
+    rateLimits: sanitizeRateLimits(result?.rateLimits ?? result?.rate_limits),
     additionalRateLimits: Array.isArray(result?.additionalRateLimits)
       ? result.additionalRateLimits.map(sanitizeAdditionalRateLimit)
       : [],
@@ -215,19 +215,22 @@ function sanitizeRateLimits(value) {
   return {
     primary: sanitizeWindow(value.primary),
     secondary: sanitizeWindow(value.secondary),
-    rateLimitReachedType: value.rateLimitReachedType ?? null,
+    rateLimitReachedType: value.rateLimitReachedType ?? value.rate_limit_reached_type ?? null,
   };
 }
 
 function sanitizeWindow(value) {
   if (!value) return null;
-  const usedPercent = numberOrNull(value.usedPercent);
+  const usedPercent = numberOrNull(value.usedPercent ?? value.used_percent);
+  if (usedPercent == null || usedPercent < 0) return null;
+  const reset = value.resetsAt ?? value.resets_at;
+  const resetsAt = Number.isSafeInteger(reset) && reset > 0 && reset <= 253402300799 ? reset : null;
   return {
     usedPercent,
-    remainingPercent: usedPercent === null ? null : Math.max(0, 100 - usedPercent),
-    windowDurationMins: numberOrNull(value.windowDurationMins),
-    resetsAt: numberOrNull(value.resetsAt),
-    resetsAtIso: unixSecondsToIso(value.resetsAt),
+    remainingPercent: Math.max(0, 100 - usedPercent),
+    windowDurationMins: numberOrNull(value.windowDurationMins ?? value.window_duration_mins),
+    resetsAt,
+    resetsAtIso: unixSecondsToIso(resetsAt),
   };
 }
 

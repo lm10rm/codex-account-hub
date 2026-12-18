@@ -1,8 +1,9 @@
 import type { SavedAccount, UsageSnapshot } from "./types";
+import { isSnapshotStale, ordinaryWindows } from "./dashboard-state";
 
 export type Order = "active" | "name" | "remaining" | "reset";
 export type Groups = Record<string, string>;
-type UsageMap = Record<string, { snapshot: UsageSnapshot | null } | undefined>;
+type UsageMap = Record<string, { snapshot: UsageSnapshot | null; error?: unknown; cached?: boolean } | undefined>;
 export type Point = {
   at: number;
   values: [number | null, number | null];
@@ -77,9 +78,7 @@ export function sample(history: History, s: UsageSnapshot, now: number): History
     s.capturedAt > now + 60
   )
     return history;
-  // Never combine a model-only bucket with the ordinary Codex timeline.
-  if (s.groups?.length && s.groups[0].id !== "codex") return history;
-  const { primary: a, secondary: b } = s;
+  const [a, b] = ordinaryWindows(s, s.capturedAt * 1000);
   const point: Point = {
     at: s.capturedAt,
     values: [a?.remainingPercent ?? null, b?.remainingPercent ?? null],
@@ -100,11 +99,13 @@ export function organize(
   group: string | null,
   search: string,
   order: Order,
+  now = Date.now(),
 ) {
   const query = search.trim().toLowerCase();
   function metric(id: string) {
     const snap = usage[id]?.snapshot;
-    const numbers = [snap?.primary, snap?.secondary].flatMap((w) => {
+    if (!snap || usage[id]?.error || usage[id]?.cached || isSnapshotStale(snap, now)) return null;
+    const numbers = ordinaryWindows(snap, now).flatMap((w) => {
       const value = order === "reset" ? w?.resetsAt : w?.remainingPercent;
       return value == null ? [] : [value];
     });

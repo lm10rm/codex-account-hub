@@ -36,6 +36,8 @@ export interface LimitGroup {
   secondary: LimitWindow | null;
   reason?: string | null;
   spendControlReached?: boolean | null;
+  hasCredits?: boolean | null;
+  unlimited?: boolean | null;
 }
 
 export interface UsageSnapshot {
@@ -49,6 +51,8 @@ export interface UsageSnapshot {
   secondary: LimitWindow | null;
   rateLimitReachedType: string | null;
   resetCreditsAvailable: number | null;
+  resetCreditsSkipped?: boolean;
+  resetCreditsCheckedAt?: number | null;
   capturedAt: number;
 }
 
@@ -63,6 +67,7 @@ export interface RuntimeInfo {
 export interface SavedAccount {
   id: string;
   identityPending: boolean;
+  vaultIssue?: string;
   label: string;
   email: string | null;
   planType: string | null;
@@ -72,6 +77,7 @@ export interface SavedAccount {
 
 export interface SwitchOutcome {
   account: SavedAccount;
+  cleanupPending: boolean;
   restartRequested: boolean;
   restartSucceeded: boolean;
   codexWasRunning: boolean;
@@ -88,12 +94,14 @@ export interface AccountList {
   access: { mode: string; reason: string | null };
 }
 
-export interface ReauthorizationOutcome {
+export interface LoginOutcome {
   account: SavedAccount;
   currentAuthUpdated: boolean;
+  cleanupPending: boolean;
 }
 
 export interface RecoveryReport {
+  vaultOnly?: boolean;
   messages: string[];
   needsAttention: boolean;
   restartSuggested: boolean;

@@ -11,6 +11,8 @@ test("shared multi-group sample preserves model windows and omits account identi
   const safe = sanitizeRateLimitsResult(value);
   assert.equal(Object.keys(safe.rateLimitsByLimitId).length,2);
   assert.equal(safe.rateLimitsByLimitId["model-test"].secondary.remainingPercent,11);
+  assert.equal(safe.rateLimitsByLimitId["model-test"].secondary.windowDurationMins,10080);
+  assert.equal(safe.rateLimitsByLimitId["model-test"].secondary.resetsAt,1730947200);
   assert.equal(safe.rateLimitResetCredits.availableCount,1);
   assert.ok(!JSON.stringify(safe).includes(value.accountId));
 });

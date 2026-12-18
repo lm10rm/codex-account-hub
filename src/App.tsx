@@ -10,7 +10,7 @@ import "./workspace.css";
 import { Quotas, traySummary } from "./Quotas";
 import { SubscriptionDate } from "./SubscriptionDate";
 import { Diagnostics } from "./Diagnostics";
-import { quotaAlert, shareQuery, runLimited } from "./dashboard-state";
+import { lowQuota, quotaAlert, shareQuery, runLimited } from "./dashboard-state";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -19,7 +19,7 @@ import type {
   AccountList,
   RecoveryReport,
   RestartResult,
-  ReauthorizationOutcome,
+  LoginOutcome,
   RuntimeInfo,
   SavedAccount,
   SwitchOutcome,
@@ -34,6 +34,7 @@ const EXIT_INSTRUCTIONS = "请先保存工作，并保持账号管理器在前�
 type Theme = "light" | "dark";
 type UsageErrorCode =
   | "authentication_required"
+  | "authentication_unverified"
   | "account_changed"
   | "timeout"
   | "runtime_unavailable"
@@ -44,7 +45,7 @@ type UsageErrorCode =
   | "app_server"
   | "local_io"
   | "unknown";
-type UsageError = { code: UsageErrorCode; message: string; reauthRequired: boolean };
+type UsageError = { code: UsageErrorCode; message: string; reauthRequired: boolean; needsRecovery?: boolean };
 type SavedUsageState = {
   state: LoadState;
   snapshot: UsageSnapshot | null;
@@ -66,6 +67,7 @@ function usageError(reason: unknown): UsageError {
       code: value.code ?? "unknown",
       message: String(value.message),
       reauthRequired: Boolean(value.reauthRequired),
+      needsRecovery: Boolean(value.needsRecovery),
     };
   }
   return {
@@ -125,6 +127,7 @@ function desktopExitPrompt(
 function errorLabel(error: UsageError) {
   if (error.code === "incompatible") return "兼容性检查未通过";
   if (error.code === "authentication_required") return "登录失效";
+  if (error.code === "authentication_unverified") return "授权待核验";
   if (error.code === "rate_limited") return "请求过于频繁";
   if (error.code === "service") return "服务暂不可用";
   if (error.code === "timeout") return "查询超时";
@@ -188,8 +191,21 @@ function ExitActions({
   );
 }
 
+function shortCode(id: string, accounts: SavedAccount[]) {
+  let size = 6;
+  while (size < id.length && accounts.some((a) => a.id !== id && a.id.endsWith(id.slice(-size)))) size += 2;
+  return id.slice(-size);
+}
+
+function identityHint(account: SavedAccount, accounts: SavedAccount[], usage?: SavedUsageState) {
+  const workspace = usage?.snapshot?.account?.workspaceName;
+  return [account.label, account.email, workspace || "工作区暂不可用", "…" + shortCode(account.id, accounts)]
+    .filter((value, index, all) => value && all.indexOf(value) === index).join(" · ");
+}
+
 function ConfirmDialog({
   dialog,
+  identity,
   renameValue,
   busy,
   onRenameValue,
@@ -199,6 +215,7 @@ function ConfirmDialog({
   damaged,
 }: {
   damaged: boolean;
+  identity: string;
   onOffline: (offline: boolean) => void;
   dialog: DialogState;
   renameValue: string;
@@ -230,15 +247,14 @@ function ConfirmDialog({
         role="dialog"
         aria-modal="true"
         aria-labelledby="dialog-title"
+        aria-describedby="dialog-identity"
         onMouseDown={(event) => event.stopPropagation()}
       >
         <div className={`dialog-icon ${isDelete || exitPrompt ? "danger" : ""}`}>
           {isDelete || exitPrompt ? "!" : isRename ? "✎" : "↻"}
         </div>
         <h2 id="dialog-title">{title}</h2>
-        <span className="identity-hint">
-          {dialog.account.email ?? "本机账号"}
-        </span>
+        <span className="identity-hint" id="dialog-identity">{identity}</span>
         {isRename ? (
           <label className="dialog-field">
             <span>账号名称</span>
@@ -389,9 +405,10 @@ export default function App() {
     managingAccount !== null ||
     recovering ||
     restarting;
-  const canQuerySubscriptions = !readOnly && !recoveryReport?.needsAttention;
+  const recoveryPending = recoveryReport?.needsAttention && !recoveryReport.vaultOnly;
+  const canQuerySubscriptions = !readOnly && !recoveryPending;
   const subscriptionAccounts = useMemo(
-    () => savedAccounts.filter((a) => !savedUsage[a.id]?.error?.reauthRequired),
+    () => savedAccounts.filter((a) => !a.vaultIssue && !savedUsage[a.id]?.error?.reauthRequired),
     [savedAccounts, savedUsage],
   );
   const { rows: subscriptions, refresh: refreshSubscription, forget: forgetSubscription } = useSubscriptions(
@@ -679,7 +696,8 @@ export default function App() {
           setState("error");
           return;
         }
-        const selected = (id: string) => !paused.current.has(id) && (!targets || targets.includes(id));
+        const selected = (id: string) => !paused.current.has(id) && (!targets || targets.includes(id))
+          && !accounts.some((a) => a.id === id && a.vaultIssue);
         const active = listing.currentAccountId;
         if (!active || !selected(active)) setState("idle");
         await Promise.all([
@@ -710,7 +728,7 @@ export default function App() {
       try {
         const listing = await reconcileAccounts();
         const latest = listing.accounts.find((item) => item.id === account.id);
-        if (!latest || latest.identityPending || listing.access.reason) return null;
+        if (!latest || latest.identityPending || latest.vaultIssue || listing.access.reason) return null;
         if (latest.isActive) return await refreshCurrentUsage(latest.id);
         const outcomes = await refreshSavedAccounts([latest]);
         return outcomes[latest.id] ?? null;
@@ -772,22 +790,27 @@ export default function App() {
     await reconcileAccounts();
   };
 
+  const reportCleanup = useCallback((message: string) => {
+    setRecoveryReport({ messages: [message], needsAttention: true, restartSuggested: false });
+  }, []);
+
   const addAccount = useCallback(async () => {
     setAddingAccount(true);
     setVaultError(null);
     setVaultNotice(null);
     try {
-      const result = await runLogin<SavedAccount>("add_account_with_login", { label: null });
+      const result = await runLogin<LoginOutcome>("add_account_with_login", { label: null });
       clearFilters();
       setVaultNotice("新账号已添加并安全保存。");
-      await refresh(true, [result.id]);
+      if (result.cleanupPending) reportCleanup("账号已保存，临时文件待清理，无需再次添加。");
+      await refresh(true, result.cleanupPending ? [] : [result.account.id]);
     } catch (reason) {
       if (errorText(reason) === "登录已取消") setVaultNotice("登录已取消，临时认证已清理。");
       else setVaultError(accountError(reason));
     } finally {
       setAddingAccount(false);
     }
-  }, [refresh, runLogin, clearFilters]);
+  }, [refresh, runLogin, clearFilters, reportCleanup]);
 
   const executeSwitch = useCallback(
     async (request: Extract<DialogState, { type: "switch" }>, force: boolean) => {
@@ -807,8 +830,9 @@ export default function App() {
         });
         setVaultNotice(`本地认证已切换到 ${outcome.account.label}。${offline ? "尚未验证在线授权。" : ""}`);
         setRestartNeeded(!outcome.restartSucceeded);
+        if (outcome.cleanupPending) reportCleanup("账号已切换，恢复记录待清理。请先重试恢复，无需再次切换。");
         setRestartMessage(
-          outcome.restartSucceeded
+          outcome.cleanupPending ? null : outcome.restartSucceeded
             ? "已检测到 Codex 启动。请在桌面端确认实际登录账号。"
             : outcome.restartWarning
               ? `账号已切换，Codex 重启未完成：${outcome.restartWarning}`
@@ -817,8 +841,8 @@ export default function App() {
         setSnapshot(null);
         clearFilters();
         setDialog(null);
-        await reconcileAccounts();
-        if (!offline) void refresh(true, [account.id]);
+        await reconcileAccounts().catch(() => setVaultError({ message: "账号已切换，列表未能更新，请刷新。" }));
+        if (!offline && !outcome.cleanupPending) void refresh(true, [account.id]);
       } catch (reason) {
         const failure = accountError(reason, "switch");
         const exitPrompt = desktopExitPrompt(failure.code, failure.message, force);
@@ -834,7 +858,7 @@ export default function App() {
         setSwitchingAccount(null);
       }
     },
-    [refresh, reconcileAccounts, clearFilters],
+    [refresh, reconcileAccounts, clearFilters, reportCleanup],
   );
 
   const executeDetach = useCallback(async (request: Extract<DialogState, { type: "detach" }>, force: boolean) => {
@@ -892,7 +916,8 @@ export default function App() {
       setVaultError(null);
       setVaultNotice(null);
       try {
-        const outcome = await runLogin<ReauthorizationOutcome>("reauthorize_account", { accountId: account.id }, account.email ?? account.label);
+        const outcome = await runLogin<LoginOutcome>("reauthorize_account", { accountId: account.id },
+          identityHint(account, savedAccounts, savedUsage[account.id]));
         paused.current.delete(account.id);
         backgroundFailures.current.delete(account.id);
         setVaultNotice(
@@ -904,7 +929,8 @@ export default function App() {
           setRestartNeeded(true);
           setRestartMessage(null);
         }
-        await refresh(true, [outcome.account.id]);
+        if (outcome.cleanupPending) reportCleanup("新授权已保存，临时文件或恢复记录待清理，无需再次授权。");
+        await refresh(true, outcome.cleanupPending ? [] : [outcome.account.id]);
       } catch (reason) {
         if (errorText(reason) === "登录已取消") setVaultNotice("登录已取消，原账号保持不变。");
         else setVaultError(accountError(reason));
@@ -912,7 +938,7 @@ export default function App() {
         setManagingAccount(null);
       }
     },
-    [refresh, runLogin],
+    [refresh, runLogin, reportCleanup, savedAccounts, savedUsage],
   );
 
   const retryRecovery = async () => {
@@ -924,6 +950,15 @@ export default function App() {
         report.messages.length ? report : { ...report, messages: ["恢复检查完成，没有待处理的问题。"] },
       );
       if (report.restartSuggested) setRestartNeeded(true);
+      if (!report.needsAttention) {
+        setSavedUsage((previous) => {
+          const next = { ...previous };
+          for (const [id, usage] of Object.entries(previous)) {
+            if (usage.error?.needsRecovery) next[id] = { ...usage, state: "idle", error: null };
+          }
+          return next;
+        });
+      }
       await refresh(true);
     } catch (reason) {
       setRecoveryReport({ messages: [errorText(reason)], needsAttention: true, restartSuggested: false });
@@ -966,7 +1001,7 @@ export default function App() {
       setVaultError(null);
       setVaultNotice(null);
       try {
-        await invoke("delete_saved_account", { accountId: account.id });
+        const warning = await invoke<string | null>("delete_saved_account", { accountId: account.id });
         forget(account.id);
         forgetSubscription(account.id);
         clearFilters();
@@ -976,7 +1011,8 @@ export default function App() {
           delete next[account.id];
           return next;
         });
-        setVaultNotice(`${account.label} 已从本机保险库删除。`);
+        if (warning) setVaultError({ message: `${account.label} 已移出账号列表。${warning}。` });
+        else setVaultNotice(`${account.label} 已从本机保险库删除。`);
       } catch (reason) {
         setVaultError(accountError(reason));
       } finally {
@@ -1045,7 +1081,8 @@ export default function App() {
     try {
       const listing = await reconcileAccounts();
       if (listing.access.reason || operationBusyRef.current) return;
-      const due = (id: string) => !paused.current.has(id) && (backgroundFailures.current.get(id)?.nextAllowedAt ?? 0) <= Date.now();
+      const due = (id: string) => !paused.current.has(id) && (backgroundFailures.current.get(id)?.nextAllowedAt ?? 0) <= Date.now()
+        && !listing.accounts.some((a) => a.id === id && a.vaultIssue);
       const active = listing.currentAccountId;
       const saved = listing.accounts.filter((a) => !a.isActive && !a.identityPending && due(a.id));
       const [currentError, outcomes] = await Promise.all([
@@ -1154,7 +1191,7 @@ export default function App() {
     !readOnly
       ? currentSnapshot
       : null;
-  const summary = traySummary(currentSnapshot, !live);
+  const summary = traySummary(currentSnapshot, !live, now);
   useEffect(() => {
     void invoke("update_tray_current_account", { label: currentName, quota: summary }).catch(() => undefined);
   }, [currentName, summary]);
@@ -1171,13 +1208,11 @@ export default function App() {
   }, [live, alerts, currentAccountId, readOnly]);
 
   const low = (a: SavedAccount) => {
-    const snap = savedUsage[a.id]?.snapshot;
-    return (
-      snap?.ordinaryUsageAllowed === false ||
-      [snap?.primary, snap?.secondary].some((w) => w?.remainingPercent != null && w.remainingPercent <= 10)
-    );
+    const usage = savedUsage[a.id];
+    return !!usage?.snapshot && !usage.error && !usage.cached && !isSnapshotStale(usage.snapshot, now)
+      && lowQuota(usage.snapshot, now);
   };
-  const issue = (a: SavedAccount) => a.identityPending || !!savedUsage[a.id]?.error;
+  const issue = (a: SavedAccount) => a.identityPending || !!a.vaultIssue || !!savedUsage[a.id]?.error;
   const matches = org.rows.filter((a) => filter === "all" || (filter === "low" ? low(a) : issue(a)));
   const refreshing = state === "loading" || refreshingVault;
 
@@ -1303,7 +1338,7 @@ export default function App() {
             <p>当前认证文件损坏，可从已保存的账号手动恢复。</p>
           </section>
         )}
-        {syncNeeded && activeAccount && !readOnly && (
+        {syncNeeded && activeAccount && !activeAccount.vaultIssue && !readOnly && (
           <section className="notice-bar" role="status">
             <p>Codex 当前登录与已保存的授权不同。请核对账号，确认后再更新。</p>
             <button disabled={operationBusy || refreshing} onClick={() => setDialog({ type: "sync", account: activeAccount, revision: revision.current })}>
@@ -1350,7 +1385,7 @@ export default function App() {
                   setRestartPrompt(undefined);
                   setRestartDialog(true);
                 }}
-                disabled={operationBusy || readOnly}
+                disabled={operationBusy || readOnly || !!recoveryPending}
               >
                 重新启动 Codex
               </button>
@@ -1466,7 +1501,7 @@ export default function App() {
                 const stale = isSnapshotStale(usage.snapshot, now);
                 const plan = usage.snapshot?.account?.planType ?? account.planType;
                 const subscription = subscriptions[account.id];
-                const blocked = operationBusy || readOnly || account.identityPending;
+                const blocked = operationBusy || readOnly || account.identityPending || !!account.vaultIssue;
                 return (
                   <article className={`account-row ${account.isActive ? "active" : ""}`} key={account.id}>
                     <div className="account-row-heading">
@@ -1477,6 +1512,9 @@ export default function App() {
                         <div>
                           <div className="account-title">
                             <h3>{account.label}</h3>
+                            {savedAccounts.some((a) => a.id !== account.id && a.label === account.label) && (
+                              <span className="identity-hint">…{shortCode(account.id, savedAccounts)}</span>
+                            )}
                             {account.isActive && <span className="active-badge">当前账号</span>}
                           </div>
                           <div className="account-subtitle">
@@ -1516,7 +1554,7 @@ export default function App() {
                               loading={!!subscription?.loading}
                               error={subscription?.error}
                               onRefresh={() => refreshSubscription(account.id)}
-                              disabled={operationBusy || !canQuerySubscriptions || !!usage.error?.reauthRequired}
+                              disabled={blocked || !canQuerySubscriptions || !!usage.error?.reauthRequired}
                               automatic={usage.snapshot?.account?.subscription}
                               manual={org.dates[account.id]}
                               now={now}
@@ -1613,7 +1651,7 @@ export default function App() {
                               </button>
                               {account.isActive && (
                                 <button
-                                  disabled={syncNeeded || !!usage.error?.reauthRequired || !!recoveryReport?.needsAttention}
+                                  disabled={syncNeeded || !!usage.error?.reauthRequired || !!recoveryPending}
                                   onClick={() => {
                                     setOpenMenu(null);
                                     setDialog({ type: "detach", account });
@@ -1640,12 +1678,18 @@ export default function App() {
                         </div>
                       </div>
                     </div>
+                    {account.vaultIssue && (
+                      <div className="account-error">
+                        <span>{account.vaultIssue}</span>
+                        <button disabled={operationBusy} onClick={() => void retryRecovery()}>检查并恢复</button>
+                      </div>
+                    )}
                     {account.identityPending && (
                       <div className="account-error">
                         旧账号身份待核验，原加密副本已保留。请通过“添加账号”重新登录，或导入当前账号。
                       </div>
                     )}
-                    {usage.error && (
+                    {usage.error && !account.vaultIssue && (
                       <div className="account-error">
                         <span title={usage.error.message}>
                           {usage.snapshot
@@ -1655,18 +1699,20 @@ export default function App() {
                         </span>
                         <button
                           onClick={() =>
-                            usage.error?.reauthRequired
-                              ? void reauthorizeAccount(account)
-                              : void refreshAccount(account)
+                            usage.error?.needsRecovery
+                              ? void retryRecovery()
+                              : usage.error?.reauthRequired
+                                ? void reauthorizeAccount(account)
+                                : void refreshAccount(account)
                           }
                           disabled={
                             state === "loading" ||
                             refreshingVault ||
                             blocked ||
-                            (usage.error.reauthRequired && !runtime?.canLogin)
+                            (!usage.error.needsRecovery && usage.error.reauthRequired && !runtime?.canLogin)
                           }
                         >
-                          {usage.error.reauthRequired ? "重新授权" : "重试"}
+                          {usage.error.needsRecovery ? "检查并恢复" : usage.error.reauthRequired ? "重新授权" : "重试"}
                         </button>
                       </div>
                     )}
@@ -1716,6 +1762,7 @@ export default function App() {
       {showDiagnostics && <Diagnostics live={live} onClose={() => setShowDiagnostics(false)} />}
       {dialog && (
         <ConfirmDialog
+          identity={identityHint(dialog.account, savedAccounts, savedUsage[dialog.account.id])}
           damaged={access?.mode === "damaged"}
           onOffline={(offline) => dialog.type === "switch" && setDialog({ ...dialog, offline })}
           dialog={dialog}

@@ -277,8 +277,10 @@ impl AppServerProcess {
             "params": if mode == Read::Background {json!({"excludeResetCreditDetails":true})} else {json!({})}
         }))
         .await?;
+        let mut lightweight = mode == Read::Background;
         let usage_result = match self.wait_for_result(3).await {
             Err(e) if mode == Read::Background && e == INVALID_PARAMS => {
+                lightweight = false;
                 self.send(json!({"method":"account/rateLimits/read","id":4,"params":{}}))
                     .await?;
                 self.wait_for_result(4).await
@@ -288,7 +290,8 @@ impl AppServerProcess {
         .map_err(|e| format!("account/rateLimits/read · {e}"))?;
 
         verify_report(&usage_result, id)?;
-        let snapshot = to_snapshot(&account_result, &usage_result);
+        let mut snapshot = to_snapshot(&account_result, &usage_result);
+        snapshot.reset_credits_skipped = lightweight && snapshot.reset_credits_available.is_none();
         snapshot.validate()?;
         Ok(snapshot)
     }
@@ -396,32 +399,61 @@ const INVALID_PARAMS: &str = "Codex 协议不兼容，请求参数不受支持";
 fn classify_rpc_error(error: &Value) -> String {
     let mut text = error["message"].as_str().unwrap_or_default().to_string();
     let data = &error["data"];
-    for field in [&data["code"], &data["error"]["code"], &data["errorCode"]] {
+    let codes = [
+        &data["code"],
+        &data["error"]["code"],
+        &data["errorCode"],
+        &error["code"],
+    ];
+    let status = [
+        &data["httpStatusCode"],
+        &data["http_status_code"],
+        &data["statusCode"],
+        &data["status"],
+        &data["status_code"],
+        &data["error"]["statusCode"],
+        &data["error"]["status"],
+    ]
+    .into_iter()
+    .chain(codes)
+    .filter_map(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
+    .find(|n| (400..600).contains(n));
+    for field in codes {
         if let Some(code) = field.as_str() {
             text.push(' ');
             text.push_str(code);
         }
     }
-    for field in [
-        &data["status"],
-        &data["statusCode"],
-        &data["httpStatusCode"],
-    ] {
-        if let Some(status) = field.as_u64() {
-            text.push_str(&format!(" HTTP {status}"));
-        }
-    }
-    safe_rpc_error(error["code"].as_i64(), &text)
+    safe_rpc_error(status.or_else(|| error["code"].as_i64()), &text)
 }
 
 fn safe_rpc_error(code: Option<i64>, text: &str) -> String {
     let lower = text.to_ascii_lowercase();
-    let status = |n: i64| {
-        code == Some(n)
-            || lower
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .any(|part| part.parse::<i64>() == Ok(n))
-    };
+    // Never treat a duration, request number or trace ID as an HTTP status.
+    let status = code.filter(|n| (400..600).contains(n)).or_else(|| {
+        let mut prefix = false;
+        for word in lower.split([' ', ':', '=', '\n']).filter(|s| !s.is_empty()) {
+            if (prefix || word == lower.trim())
+                && let Ok(n @ 400..=599) = word.trim_end_matches([',', '.']).parse::<i64>()
+            {
+                return Some(n);
+            }
+            prefix = matches!(
+                word,
+                "http" | "http/1.1" | "http/2" | "status" | "statuscode"
+            );
+        }
+        None
+    });
+    match status {
+        Some(429) => return "请求过于频繁，请稍后重试".into(),
+        Some(500..=599) => return "服务暂时不可用，请稍后重试".into(),
+        Some(408) => return "App Server 请求超时".into(),
+        Some(n) if !matches!(n, 400 | 401 | 403) => {
+            return format!("App Server 请求失败（HTTP {n}）");
+        }
+        _ => {}
+    }
     if [
         "token_revoked",
         "session_revoked",
@@ -440,23 +472,21 @@ fn safe_rpc_error(code: Option<i64>, text: &str) -> String {
         || lower.contains("refresh token was already used")
     {
         "登录失效，刷新令牌已使用，请重新授权".into()
-    } else if status(401)
+    } else if lower.contains("invalid_grant") || lower.contains("not logged in") {
+        "登录失效，请重新授权".into()
+    } else if status == Some(401)
         || [
             "unauthorized",
-            "invalid_grant",
             "token expired",
-            "not logged in",
             "authentication required",
             "authentication failed",
         ]
         .iter()
         .any(|s| lower.contains(s))
     {
-        "登录失效，请重新授权".into()
-    } else if status(429) || lower.contains("too many requests") {
+        "授权待核验，请稍后重试或手动验证".into()
+    } else if lower.contains("too many requests") {
         "请求过于频繁，请稍后重试".into()
-    } else if [500, 502, 503, 504].into_iter().any(status) {
-        "服务暂时不可用，请稍后重试".into()
     } else if lower.contains("timed out") || lower.contains("timeout") {
         "App Server 请求超时".into()
     } else if code == Some(-32602) {
@@ -579,6 +609,69 @@ mod login_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_confirmed_auth_failures_pause_a_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = crate::diagnostics::History::load(dir.path());
+        for (error, expected) in [
+            (
+                json!({"code":-32603,"data":{"statusCode":429},"message":"retry in 401 seconds"}),
+                "rate_limited",
+            ),
+            (
+                json!({"data":{"status":"503"},"message":"request 401"}),
+                "service",
+            ),
+            (
+                json!({"code":429,"message":"HTTP 401 unauthorized"}),
+                "rate_limited",
+            ),
+            (
+                json!({"code":-32603,"message":"request 401 private"}),
+                "app_server",
+            ),
+            (
+                json!({"code":-32603,"message":"HTTP 401"}),
+                "authentication_unverified",
+            ),
+            (
+                json!({"code":401,"message":"access token expired"}),
+                "authentication_unverified",
+            ),
+            (
+                json!({"code":-32603,"message":"timeout after 401 seconds"}),
+                "timeout",
+            ),
+            (
+                json!({"code":401,"data":{"error":{"code":"token_revoked"}}}),
+                "authentication_required",
+            ),
+        ] {
+            let err = crate::finish_query(
+                Err(format!(
+                    "account/rateLimits/read · {}",
+                    classify_rpc_error(&error)
+                )),
+                Err("无法清理临时认证文件 private".into()),
+            )
+            .unwrap_err();
+            assert!(err.needs_recovery);
+            assert_eq!(err.code, expected);
+            assert!(!err.message.contains("private"));
+            history.query("test", "查询", Some(b"fixture"), Some(&err));
+            assert_eq!(
+                crate::diagnostics::History::load(dir.path()).denied("test", b"fixture"),
+                expected == "authentication_required"
+            );
+        }
+        let transient =
+            crate::UsageQueryError::from(classify_rpc_error(&json!({"data":{"status":429}})));
+        history.query("test", "手动验证", Some(b"fixture"), Some(&transient));
+        assert!(history.denied("test", b"fixture"));
+        history.query("test", "手动验证", Some(b"fixture"), None);
+        assert!(!history.has_marker("test"));
+    }
 
     #[test]
     fn distinguishes_revocation_from_generic_rpc_errors() {

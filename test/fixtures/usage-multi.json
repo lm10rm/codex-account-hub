@@ -4,7 +4,7 @@
   "rateLimits": {"limitId":"codex","primary":{"usedPercent":34,"windowDurationMins":300}},
   "rateLimitsByLimitId": {
     "codex":{"limitId":"codex","primary":{"usedPercent":34,"windowDurationMins":300}},
-    "model-test":{"limitId":"model-test","limitName":"Model quota","normalModelSlug":"model-example","secondary":{"usedPercent":89,"windowDurationMins":10080}}
+    "model-test":{"limitId":"model-test","limitName":"Model quota","normalModelSlug":"model-example","secondary":{"used_percent":89,"window_duration_mins":10080,"resets_at":1730947200}}
   },
   "rateLimitResetCredits":{"availableCount":1}
 }

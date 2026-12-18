@@ -41,7 +41,7 @@ Rust 本地核心
 - 使用比例和重置时间。
 - 后端提供时的 reset credits。
 
-初始化时核对返回的 Codex Home。查询按响应中可用的用户与工作区字段核对身份，无法识别额度窗口时保留旧缓存。新增和重新授权在隔离目录验证账号元数据，导入当前登录还要在线读取额度。界面只接收显式映射的结果与经过过滤的 RPC 错误。
+初始化时核对返回的 Codex Home。查询按响应中可用的用户与工作区字段核对身份，无法识别任何额度信号时保留旧缓存。新增和重新授权在隔离目录验证账号元数据，导入当前登录还要在线读取额度。界面只接收显式映射的结果与经过过滤的 RPC 错误。
 
 每份额度快照携带本地哈希账号 ID。查询前后会读取认证身份，如果期间账号变化或认证消失，丢弃本次结果并返回 `account_changed`，不写入额度缓存。保险库凭据加载和隔离查询回写时也会检查身份一致。
 
@@ -59,7 +59,7 @@ Rust 本地核心
 
 ## 多组额度与协议兼容
 
-`quota.rs` 统一读取 `rateLimitsByLimitId`、旧式 `rateLimits` 与可选的附加额度。优先展示 `codex` 分组，同一标识只展示一次。以分组返回的信息为主，用旧结构补足缺失内容。主次窗口独立解析，保留模型别名、受限原因和支出限制标记。无可用百分比时返回兼容性错误。协议参考 [额度响应](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server-protocol/schema/typescript/v2/GetAccountRateLimitsResponse.ts) 和 [分组字段](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server-protocol/schema/typescript/v2/RateLimitSnapshot.ts)。
+`quota.rs` 统一读取 `rateLimitsByLimitId`、旧式 `rateLimits` 与可选的附加额度。优先展示 `codex` 分组，同一标识只展示一次。以分组返回的信息为主，用旧结构补足缺失内容。只有 `codex` 组或无分组的旧快照可提供默认窗口。仅有模型组、点数或限制信号时保留相应信息，缺失的百分比保持为空。协议参考 [额度响应](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server-protocol/schema/typescript/v2/GetAccountRateLimitsResponse.ts) 和 [分组字段](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server-protocol/schema/typescript/v2/RateLimitSnapshot.ts)。
 
 运行诊断重新发现 CLI，使用临时目录执行一次初始化。只有经过校验的实时快照能用来显示最近一次用户和工作区核验状态。服务端未返回的身份字段标记为未提供。
 
@@ -120,6 +120,10 @@ v2 账号 ID 取带版本的用户与工作区组合的 SHA-256 前 24 位十六
 桌面进程核验或关闭失败返回 `desktop_exit`，不引导认证恢复。切换流程检查待处理的认证事务和目标隔离目录，存在相关遗留记录时返回 `recovery_required`。普通切换失败返回 `switch_failed`。重试正常退出会重新执行核验，始终使用 `force: false`。
 
 ## 启动恢复
+
+启动和手动恢复按索引中的存储键检查保险库，兼容迁移后的 `vaultKey`。常规检查只读取文件名和元数据。仅当索引仍在、正式密文缺失、删除暂存的身份和存储键吻合且没有冲突副本时，才将暂存移回原位。孤立、缺失和冲突会提示核对。现有索引没有密文版本号，无法据此推断同一身份的授权与标签是否来自同一次更新。
+
+登录或切换提交后，清理失败通过 `cleanupPending` 返回，仍保留账号和重启提示。恢复时如果目标授权已与保险库一致，只结束事务，避免再次保存。
 
 `recovery.rs` 在窗口开始加载前检查 `switch-transaction.dpapi`。原文件未变化时保留原登录；目标认证已生效时同步保险库并结束事务；出现其他有效登录时保留外部变更；主认证缺失或损坏且有有效原认证时尝试恢复。记录损坏、Home 不匹配或写入失败时保留记录并返回可重试提示，不阻止界面启动。
 

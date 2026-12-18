@@ -22,6 +22,7 @@ type Props = {
 export function AddAccount({ canLogin, current, onClose, onLogin, onCurrent, onImported }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [json, setJson] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   const [busy, setBusy] = useState(false);
   useEffect(() => {
     const el = dialog.current!;
@@ -40,7 +41,8 @@ export function AddAccount({ canLogin, current, onClose, onLogin, onCurrent, onI
         <button className="icon-button" aria-label="关闭" onClick={onClose} disabled={busy}><Icon name="close" /></button>
       </header>
       {json ? (
-        <JsonImport onBack={() => setJson(false)} onClose={onClose} onImported={onImported} busy={busy} setBusy={setBusy} />
+        <JsonImport key={attempt} onReselect={() => setAttempt(attempt + 1)}
+          onBack={() => setJson(false)} onClose={onClose} onImported={onImported} busy={busy} setBusy={setBusy} />
       ) : (
         <div className="add-methods">
           <button disabled={!canLogin} onClick={onLogin}>
@@ -65,9 +67,10 @@ type JsonProps = Pick<Props, "onImported" | "onClose"> & {
   busy: boolean;
   setBusy: (value: boolean) => void;
   onBack: () => void;
+  onReselect: () => void;
 };
 
-function JsonImport({ onImported, onClose, onBack, busy, setBusy }: JsonProps) {
+function JsonImport({ onImported, onClose, onBack, onReselect, busy, setBusy }: JsonProps) {
   const request = useRef("");
   const locked = useRef(false);
   const stop = useRef(false);
@@ -79,6 +82,7 @@ function JsonImport({ onImported, onClose, onBack, busy, setBusy }: JsonProps) {
   const [error, setError] = useState("");
   const [progress, setProgress] = useState("");
   const [finished, setFinished] = useState(false);
+  const [interrupted, setInterrupted] = useState(false);
   const [recovery, setRecovery] = useState(false);
   const [working, setWorking] = useState<number>();
   const picking = !preview && !finished && !busy && ready;
@@ -173,6 +177,9 @@ function JsonImport({ onImported, onClose, onBack, busy, setBusy }: JsonProps) {
         }
       }
     } catch (reason) {
+      // A rejected command has no row outcome. Keep completed rows and
+      // discard the old request/revision when the user selects again.
+      setInterrupted(true);
       setError(String(reason));
     } finally {
       setWorking(undefined);
@@ -205,7 +212,9 @@ function JsonImport({ onImported, onClose, onBack, busy, setBusy }: JsonProps) {
       {preview && (
         <>
           <div className="import-summary" role="status">
-            {progress || (finished
+            {progress || (interrupted
+              ? successes ? `导入中断 · 已导入 ${successes}` : "导入中断 · 尚未导入"
+              : finished
               ? `已导入 ${successes} · 跳过 ${rows.length - successes - failures} · 失败 ${failures}`
               : `共 ${rows.length} 份 · 已选 ${selected.length} 份`)}
             {working !== undefined && indicesRemaining > 0 && (
@@ -213,7 +222,7 @@ function JsonImport({ onImported, onClose, onBack, busy, setBusy }: JsonProps) {
                 {stopping ? "当前项完成后停止" : "停止后续导入"}
               </button>
             )}
-            {!finished && !busy && <button className="text-action" onClick={() => { setPreview(undefined); setSelected([]); setError(""); setDragging(false); }}>重新选择</button>}
+            {(!finished || interrupted) && !busy && <button className="text-action" onClick={onReselect}>重新选择</button>}
           </div>
           <ul className="import-rows" aria-label="导入明细">
             {rows.map((row, index) => (
@@ -223,7 +232,9 @@ function JsonImport({ onImported, onClose, onBack, busy, setBusy }: JsonProps) {
                     disabled={busy} onChange={(e) => setSelected(e.target.checked ? [...selected, index].sort((a,b) => a-b) : selected.filter((i) => i !== index))} />
                 ) : <Icon name={row.status === "imported" ? "check" : "list"} />}
                 <span><strong>{row.email ?? row.source}</strong>{row.email && <small>{row.source}</small>}</span>
-                <span>{working === index ? "正在验证…" : finished && row.status === "ready" ? "已跳过" : row.message}</span>
+                <span>{working === index ? "正在验证…" : finished && row.status === "ready"
+                  ? interrupted && selected.includes(index) ? "未完成" : "已跳过"
+                  : row.message}</span>
               </li>
             ))}
           </ul>
@@ -234,7 +245,7 @@ function JsonImport({ onImported, onClose, onBack, busy, setBusy }: JsonProps) {
       <div className="import-actions">
         {finished ? (
           <>
-            {retry.length > 0 && !recovery && <button className="button" disabled={busy} onClick={() => void confirm(retry)}>重试失败项</button>}
+            {retry.length > 0 && !recovery && !interrupted && <button className="button" disabled={busy} onClick={() => void confirm(retry)}>重试失败项</button>}
             <button className="button primary" disabled={busy} onClick={onClose}>完成</button>
           </>
         ) : (

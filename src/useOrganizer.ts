@@ -79,7 +79,7 @@ export function useOrganizer(
     );
     setGroup(next || null);
   };
-  const rows = organize(accounts, usage, groups, group, search, order);
+  const rows = organize(accounts, usage, groups, group, search, order, now);
   return {
     dates,
     setDate(id: string, date: string | null) {

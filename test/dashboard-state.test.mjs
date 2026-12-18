@@ -6,7 +6,7 @@ import ts from "typescript";
 // Transpile the production helpers so the suite also runs on Node 22 without TS flags.
 const source = await readFile(new URL("../src/dashboard-state.ts", import.meta.url), "utf8");
 const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext } });
-const { parseAutoRefresh, snapshotForAccount, isSnapshotStale, quotaAlert, shareQuery, runLimited } = await import(
+const { parseAutoRefresh, snapshotForAccount, isSnapshotStale, quotaAlert, lowQuota, shareQuery, runLimited } = await import(
   `data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`
 );
 
@@ -45,6 +45,17 @@ test("quota signals require fresh matching observations and explicit recovery", 
   assert.equal(quotaAlert(s(0,false),s(100,null)),null);
   assert.equal(quotaAlert(s(0,false),s(100,true)),"recovered");
   assert.equal(quotaAlert(s(0,false),{...s(100,true),capturedAt:45}),null);
+});
+
+test("model-only and expired windows never supply an ordinary low balance", () => {
+  const regular = {accountId:"a",capturedAt:100,primary:{remainingPercent:65}};
+  const model = {...regular,primary:{remainingPercent:5},groups:[{id:"model",primary:{remainingPercent:5}}]};
+  assert.equal(lowQuota(model,100000),false);
+  assert.equal(quotaAlert(regular,model),null);
+  assert.equal(quotaAlert(regular,{...model,ordinaryUsageAllowed:false}),"blocked");
+  assert.equal(lowQuota({...regular,primary:{remainingPercent:10.4}},100000),false);
+  assert.equal(lowQuota({...regular,primary:{remainingPercent:0,resetsAt:100}},100000),false);
+  assert.equal(quotaAlert(regular,{...model,groups:[...model.groups,{id:"codex",secondary:{remainingPercent:8}}]}),"low");
 });
 
 test("duplicate quota calls share work and release on failure", async () => {
