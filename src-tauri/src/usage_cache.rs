@@ -11,6 +11,8 @@ const CACHE_VERSION: u32 = 1;
 struct CacheFile {
     version: u32,
     snapshots: HashMap<String, UsageSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sealed_emails: Option<Vec<u8>>,
 }
 
 #[derive(Clone)]
@@ -58,6 +60,13 @@ impl UsageCache {
         if let Some(current) = state.snapshots.get(&account_id) {
             if current.captured_at > snapshot.captured_at {
                 return Ok(snapshot);
+            }
+            if let (Some(previous), Some(account)) = (&current.account, &mut snapshot.account)
+                && account.email.is_none()
+                && account.display_email.is_none()
+            {
+                account.email.clone_from(&previous.email);
+                account.display_email.clone_from(&previous.display_email);
             }
             if snapshot.reset_credits_skipped && current.reset_credits_available.is_some() {
                 snapshot.reset_credits_available = current.reset_credits_available;
@@ -110,6 +119,12 @@ fn read_cache(data_dir: &Path) -> Result<HashMap<String, UsageSnapshot>, String>
     if cache.version != CACHE_VERSION {
         return Err(format!("不支持的额度缓存版本：{}", cache.version));
     }
+    // Older caches and caches copied from a different Windows profile still provide quotas.
+    let mut emails: HashMap<String, String> = cache
+        .sealed_emails
+        .and_then(|bytes| crate::vault::unprotect(&bytes).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
     Ok(cache
         .snapshots
         .into_iter()
@@ -118,6 +133,9 @@ fn read_cache(data_dir: &Path) -> Result<HashMap<String, UsageSnapshot>, String>
             if snapshot.account_id.is_empty() {
                 snapshot.account_id = id.clone();
             }
+            if let Some(account) = &mut snapshot.account {
+                account.display_email = emails.remove(&id);
+            }
             (snapshot.account_id == id).then_some((id, snapshot))
         })
         .collect())
@@ -125,14 +143,24 @@ fn read_cache(data_dir: &Path) -> Result<HashMap<String, UsageSnapshot>, String>
 
 fn write_cache(data_dir: &Path, snapshots: &HashMap<String, UsageSnapshot>) -> Result<(), String> {
     let mut snapshots = snapshots.clone();
-    for snapshot in snapshots.values_mut() {
+    let mut emails = HashMap::new();
+    for (id, snapshot) in &mut snapshots {
         if let Some(account) = snapshot.account.as_mut() {
             account.workspace_name = None;
+            if let Some(email) = account.display_email.take() {
+                emails.insert(id, email);
+            }
         }
     }
+    let sealed_emails = if emails.is_empty() {
+        None
+    } else {
+        crate::vault::protect(&serde_json::to_vec(&emails).map_err(|e| e.to_string())?).ok()
+    };
     let bytes = serde_json::to_vec(&CacheFile {
         version: CACHE_VERSION,
         snapshots,
+        sealed_emails,
     })
     .map_err(|error| error.to_string())?;
     atomic_write(&cache_path(data_dir), &bytes)
@@ -221,6 +249,7 @@ mod tests {
                 workspace_name: Some("private workspace".to_string()),
                 account_type: Some("chatgpt".to_string()),
                 email: Some("a***@example.com".to_string()),
+                display_email: Some("alice@example.com".to_string()),
                 plan_type: Some("plus".to_string()),
                 subscription: None,
             }),
@@ -264,10 +293,30 @@ mod tests {
                 .map(|s| s.until),
             Some(1735689600)
         );
-        assert!(
-            !fs::read_to_string(cache_path(&dir))
+        let raw = fs::read_to_string(cache_path(&dir)).unwrap();
+        assert!(!raw.contains("private workspace"));
+        assert!(!raw.contains("alice@example.com"));
+        #[cfg(windows)]
+        assert_eq!(
+            loaded["aaaaaaaaaaaaaaaaaaaaaaaa"]
+                .account
+                .as_ref()
                 .unwrap()
-                .contains("private workspace")
+                .display_email
+                .as_deref(),
+            Some("alice@example.com")
+        );
+        let mut legacy: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        legacy.as_object_mut().unwrap().remove("sealedEmails");
+        fs::write(cache_path(&dir), legacy.to_string()).unwrap();
+        let loaded = read_cache(&dir).unwrap();
+        assert!(
+            loaded["aaaaaaaaaaaaaaaaaaaaaaaa"]
+                .account
+                .as_ref()
+                .unwrap()
+                .display_email
+                .is_none()
         );
         assert_eq!(
             loaded["aaaaaaaaaaaaaaaaaaaaaaaa"]
@@ -277,6 +326,29 @@ mod tests {
             Some("a***@example.com")
         );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn missing_email_only_reuses_the_same_accounts_cached_address() {
+        tauri::async_runtime::block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = UsageCache::load(dir.path());
+            let first = snapshot(10);
+            let id = first.account_id.clone();
+            cache.store(dir.path(), id.clone(), first).await.unwrap();
+            let mut next = snapshot(20);
+            let account = next.account.as_mut().unwrap();
+            account.email = None;
+            account.display_email = None;
+            let same = cache.store(dir.path(), id, next.clone()).await.unwrap();
+            assert_eq!(
+                same.account.unwrap().display_email.as_deref(),
+                Some("alice@example.com")
+            );
+            next.account_id = "other".into();
+            let other = cache.store(dir.path(), "other".into(), next).await.unwrap();
+            assert!(other.account.unwrap().display_email.is_none());
+        });
     }
 
     #[test]

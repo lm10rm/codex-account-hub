@@ -14,6 +14,7 @@ export interface Subscription {
 }
 
 export interface AccountInfo {
+  displayEmail?: string | null;
   subscription?: Subscription | null;
   workspaceName?: string | null;
   accountType: string | null;
@@ -65,6 +66,7 @@ export interface RuntimeInfo {
 }
 
 export interface SavedAccount {
+  alias?: string;
   id: string;
   identityPending: boolean;
   vaultIssue?: string;

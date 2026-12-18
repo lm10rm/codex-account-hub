@@ -160,13 +160,19 @@ fn confirmation_saves_verified_rotation_and_leaves_source_and_live_login_alone()
         let mut doc: Value = serde_json::from_slice(&backup).unwrap();
         doc["tokens"]["access_token"] = "rotated".into();
         let rotated = serde_json::to_vec(&doc).unwrap();
-        let result = install(data.path(), home, &auth, |path| async {
-            let dir = PathBuf::from(path);
-            assert!(dir.starts_with(data.path().join("login")));
-            assert_eq!(fs::read(dir.join("auth.json")).unwrap(), backup);
-            fs::write(dir.join("auth.json"), &rotated).unwrap();
-            Ok(snapshot(&rotated))
-        })
+        let result = install(
+            data.path(),
+            home,
+            &auth,
+            Some("  项目组  ".into()),
+            |path| async {
+                let dir = PathBuf::from(path);
+                assert!(dir.starts_with(data.path().join("login")));
+                assert_eq!(fs::read(dir.join("auth.json")).unwrap(), backup);
+                fs::write(dir.join("auth.json"), &rotated).unwrap();
+                Ok(snapshot(&rotated))
+            },
+        )
         .await;
         assert_eq!(result.status, Status::Imported);
         let id = &result.usage.unwrap().account_id;
@@ -176,16 +182,30 @@ fn confirmation_saves_verified_rotation_and_leaves_source_and_live_login_alone()
         for dir in fs::read_dir(data.path().join("login")).unwrap() {
             assert!(!dir.unwrap().path().join("auth.json").exists());
         }
-        let repeated = install(data.path(), home, &auth, |_| async {
+        let repeated = install(data.path(), home, &auth, Some("覆盖".into()), |_| async {
             panic!("duplicate must never call the server")
         })
         .await;
         assert_eq!(repeated.status, Status::Conflict);
         assert!(
-            vault::import_new_backup(data.path(), &backup, snapshot(&backup).account.unwrap())
-                .is_err()
+            vault::import_new_backup(
+                data.path(),
+                &backup,
+                snapshot(&backup).account.unwrap(),
+                None
+            )
+            .is_err()
         );
         assert_eq!(vault::load_saved_auth(data.path(), id).unwrap(), rotated);
+        assert_eq!(
+            vault::list_accounts(data.path()).unwrap()[0].label,
+            "项目组"
+        );
+        assert!(vault::rename_account(data.path(), id, &"长".repeat(81)).is_err());
+        assert_eq!(
+            vault::rename_account(data.path(), id, "  ").unwrap().label,
+            "c***@example.test"
+        );
     });
 }
 
@@ -203,7 +223,7 @@ fn failed_validation_and_external_login_cannot_commit() {
             ("服务暂时不可用 private", true),
             ("登录失效 private", false),
         ] {
-            let result = install(data.path(), home, &incoming, |_| async {
+            let result = install(data.path(), home, &incoming, None, |_| async {
                 Err(message.into())
             })
             .await;
@@ -211,12 +231,12 @@ fn failed_validation_and_external_login_cannot_commit() {
             assert_eq!(result.retryable, retry);
             assert!(!serde_json::to_string(&result).unwrap().contains("private"));
         }
-        let wrong = install(data.path(), home, &incoming, |_| async {
+        let wrong = install(data.path(), home, &incoming, None, |_| async {
             Ok(snapshot(&example("wrong")))
         })
         .await;
         assert_eq!(wrong.status, Status::Failed);
-        let changed = install(data.path(), home, &incoming, |path| async {
+        let changed = install(data.path(), home, &incoming, None, |path| async {
             fs::write(
                 PathBuf::from(path).join("auth.json"),
                 fixture("other", "team", "second"),
@@ -226,7 +246,7 @@ fn failed_validation_and_external_login_cannot_commit() {
         })
         .await;
         assert_eq!(changed.status, Status::Failed);
-        let external = install(data.path(), home, &incoming, |_| async {
+        let external = install(data.path(), home, &incoming, None, |_| async {
             fs::write(main.path().join("auth.json"), &incoming).unwrap();
             Ok(snapshot(&incoming))
         })

@@ -1,4 +1,4 @@
-import type { LimitGroup, UsageSnapshot } from "./types";
+import type { LimitGroup, SavedAccount, UsageSnapshot } from "./types";
 
 export type AutoRefreshMinutes = 0 | 10 | 30 | 60;
 
@@ -10,6 +10,18 @@ export function parseAutoRefresh(saved: string | null): AutoRefreshMinutes {
 
 export function snapshotForAccount(snapshot: UsageSnapshot | null, accountId: string | null) {
   return snapshot && accountId && snapshot.accountId === accountId ? snapshot : null;
+}
+
+export function displayAccount(account: SavedAccount, snapshot: UsageSnapshot | null): SavedAccount {
+  // Older indexes used the masked email itself as the default label.
+  const alias = account.label === (account.email ?? "Codex 账号") ? "" : account.label;
+  const info = snapshotForAccount(snapshot, account.id)?.account;
+  return {
+    ...account,
+    alias,
+    email: info?.email ?? account.email,
+    label: alias || info?.displayEmail || account.email || info?.email || "Codex 账号",
+  };
 }
 
 export function isSnapshotStale(snapshot: UsageSnapshot | null, now: number) {

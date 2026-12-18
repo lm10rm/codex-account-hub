@@ -119,6 +119,7 @@ export function organize(
         [
           a.label,
           a.email,
+          snap?.account?.displayEmail,
           a.planType,
           snap?.account?.planType,
           snap?.account?.workspaceName,

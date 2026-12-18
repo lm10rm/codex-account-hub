@@ -398,7 +398,7 @@ fn update_tray_current_account(
             .take(n)
             .collect::<String>()
     };
-    let label = clip(&label, 28);
+    let label = clip(&label, 256);
     let label = match quota {
         Some(summary) if !summary.is_empty() => format!("{label} · {}", clip(&summary, 70)),
         _ => label,
@@ -411,7 +411,7 @@ fn update_tray_current_account(
         .map_err(|error| error.to_string())?;
     tray_state
         .tray
-        .set_tooltip(Some(format!("Codex Account Hub · {label}")))
+        .set_tooltip(Some(format!("Codex Account Hub · {}", clip(&label, 100))))
         .map_err(|error| error.to_string())
 }
 

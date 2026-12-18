@@ -25,7 +25,7 @@ import type {
   SwitchOutcome,
   UsageSnapshot,
 } from "./types";
-import { isSnapshotStale, parseAutoRefresh, snapshotForAccount } from "./dashboard-state";
+import { displayAccount, isSnapshotStale, parseAutoRefresh, snapshotForAccount } from "./dashboard-state";
 import type { AutoRefreshMinutes } from "./dashboard-state";
 
 type LoadState = "idle" | "loading" | "ready" | "error";
@@ -199,7 +199,7 @@ function shortCode(id: string, accounts: SavedAccount[]) {
 
 function identityHint(account: SavedAccount, accounts: SavedAccount[], usage?: SavedUsageState) {
   const workspace = usage?.snapshot?.account?.workspaceName;
-  return [account.label, account.email, workspace || "工作区暂不可用", "…" + shortCode(account.id, accounts)]
+  return [account.label, account.alias && account.email, workspace || "工作区暂不可用", "…" + shortCode(account.id, accounts)]
     .filter((value, index, all) => value && all.indexOf(value) === index).join(" · ");
 }
 
@@ -234,7 +234,7 @@ function ConfirmDialog({
     : isDetach ? "退出当前账号并保留授权？"
     : isSync ? "更新已保存授权？"
     : isRename
-      ? "重命名账号"
+      ? "设置账号别名"
       : isDelete
         ? `删除 ${dialog.account.label}？`
         : dialog.restartCodex
@@ -257,14 +257,15 @@ function ConfirmDialog({
         <span className="identity-hint" id="dialog-identity">{identity}</span>
         {isRename ? (
           <label className="dialog-field">
-            <span>账号名称</span>
+            <span>本机别名 · 留空使用完整邮箱</span>
             <input
               autoFocus
+              placeholder="例如 工作主号"
               maxLength={80}
               value={renameValue}
               onChange={(event) => onRenameValue(event.target.value)}
               onKeyDown={(event) => {
-                if (event.key === "Enter" && renameValue.trim()) onConfirm(false);
+                if (event.key === "Enter" && !event.nativeEvent.isComposing && !busy) onConfirm(false);
               }}
             />
           </label>
@@ -312,7 +313,7 @@ function ConfirmDialog({
             <button
               className={`button ${isDelete ? "danger" : "primary"}`}
               onClick={() => onConfirm(false)}
-              disabled={busy || (isRename && !renameValue.trim())}
+              disabled={busy}
             >
               {busy
                 ? "处理中…"
@@ -321,7 +322,7 @@ function ConfirmDialog({
                 : isDelete
                   ? "确认删除"
                   : isRename
-                    ? "保存名称"
+                    ? !renameValue.trim() && dialog.account.alias ? "清除别名" : "保存别名"
                     : dialog.restartCodex
                       ? "切换并重启"
                       : "确认切换"}
@@ -348,8 +349,12 @@ export default function App() {
   const [currentAccountId, setCurrentAccountId] = useState<string | null>(null);
   const currentAccountIdRef = useRef<string | null>(null);
   const [autoRefreshMinutes, setAutoRefreshMinutes] = useState<AutoRefreshMinutes>(initialAutoRefresh);
-  const [savedAccounts, setSavedAccounts] = useState<SavedAccount[]>([]);
+  const [storedAccounts, setSavedAccounts] = useState<SavedAccount[]>([]);
   const [savedUsage, setSavedUsage] = useState<Record<string, SavedUsageState>>({});
+  const savedAccounts = useMemo(
+    () => storedAccounts.map((a) => displayAccount(a, savedUsage[a.id]?.snapshot ?? null)),
+    [storedAccounts, savedUsage],
+  );
   const [refreshingVault, setRefreshingVault] = useState(false);
   const [now, setNow] = useState(Date.now());
   const org = useOrganizer(savedAccounts, savedUsage, now);
@@ -384,7 +389,10 @@ export default function App() {
   const [dialog, setDialog] = useState<DialogState | null>(null);
   const [renameValue, setRenameValue] = useState("");
   const [vaultError, setVaultError] = useState<AccountError | null>(null);
-  const [vaultNotice, setVaultNotice] = useState<string | null>(null);
+  const [vaultNotice, setVaultNotice] = useState<string | { message: string; accountId: string } | null>(null);
+  const addedAccount = vaultNotice && typeof vaultNotice !== "string"
+    ? savedAccounts.find((a) => a.id === vaultNotice.accountId && !a.identityPending && !a.vaultIssue)
+    : null;
   const { runLogin, loginDialog } = useLoginFlow();
   const [recoveryReport, setRecoveryReport] = useState<RecoveryReport | null>(null);
   const [recovering, setRecovering] = useState(false);
@@ -424,10 +432,10 @@ export default function App() {
   }, [autoSubscriptions]);
 
   useEffect(() => {
-    if (!vaultNotice || vaultError || error) return;
+    if (!vaultNotice || vaultError || error || addingAccount || importing) return;
     const timer = window.setTimeout(() => setVaultNotice(null), NOTICE_DURATION_MS);
     return () => window.clearTimeout(timer);
-  }, [vaultNotice, vaultError, error]);
+  }, [vaultNotice, vaultError, error, addingAccount, importing]);
 
   useEffect(() => {
     if (!restartMessage || restartNeeded) return;
@@ -759,7 +767,7 @@ export default function App() {
       });
       paused.current.delete(result.id);
       clearFilters();
-      setVaultNotice("当前账号已安全保存。");
+      setVaultNotice({ message: "当前账号已安全保存。", accountId: result.id });
       await refresh(true, [result.id]);
     } catch (reason) {
       setVaultError(accountError(reason));
@@ -801,7 +809,7 @@ export default function App() {
     try {
       const result = await runLogin<LoginOutcome>("add_account_with_login", { label: null });
       clearFilters();
-      setVaultNotice("新账号已添加并安全保存。");
+      setVaultNotice({ message: "新账号已添加并安全保存。", accountId: result.account.id });
       if (result.cleanupPending) reportCleanup("账号已保存，临时文件待清理，无需再次添加。");
       await refresh(true, result.cleanupPending ? [] : [result.account.id]);
     } catch (reason) {
@@ -828,7 +836,7 @@ export default function App() {
           offline,
           force,
         });
-        setVaultNotice(`本地认证已切换到 ${outcome.account.label}。${offline ? "尚未验证在线授权。" : ""}`);
+        setVaultNotice(`本地认证已切换到 ${account.label}。${offline ? "尚未验证在线授权。" : ""}`);
         setRestartNeeded(!outcome.restartSucceeded);
         if (outcome.cleanupPending) reportCleanup("账号已切换，恢复记录待清理。请先重试恢复，无需再次切换。");
         setRestartMessage(
@@ -892,6 +900,12 @@ export default function App() {
     }
   }, [reconcileAccounts]);
 
+  function openAlias(account: SavedAccount) {
+    setOpenMenu(null);
+    setRenameValue(account.alias ?? "");
+    setDialog({ type: "rename", account });
+  }
+
   const executeRename = useCallback(async (account: SavedAccount, label: string) => {
     setManagingAccount(account.id);
     setVaultError(null);
@@ -901,7 +915,7 @@ export default function App() {
       setSavedAccounts((accounts) =>
         accounts.map((item) => (item.id === account.id ? { ...updated, isActive: item.isActive } : item)),
       );
-      setVaultNotice("账号名称已更新。");
+      setVaultNotice(label ? "账号别名已更新。" : "已清除账号别名。");
     } catch (reason) {
       setVaultError(accountError(reason));
     } finally {
@@ -1026,7 +1040,6 @@ export default function App() {
     if (!dialog) return;
     setOpenMenu(null);
     const current = dialog;
-    if (current.type === "rename" && !renameValue.trim()) return;
     if (current.type === "switch") return executeSwitch(current, force);
     if (current.type === "detach") return executeDetach(current, force);
     if (current.type === "sync") {
@@ -1064,7 +1077,7 @@ export default function App() {
   const activeAccount = sortedAccounts.find((account) => account.isActive) ?? null;
   operationBusyRef.current = operationBusy;
   const currentSnapshot = snapshotForAccount(snapshot, currentAccountId);
-  const currentName = activeAccount?.label ?? currentSnapshot?.account?.email ?? "未识别当前账号";
+  const currentName = activeAccount?.label ?? currentSnapshot?.account?.displayEmail ?? currentSnapshot?.account?.email ?? "未识别当前账号";
 
   const runBackgroundRefresh = useCallback(async () => {
     if (
@@ -1291,7 +1304,8 @@ export default function App() {
             </h1>
             <div className="active-line">
               <i className={"status-dot" + (!currentAccountId ? " unknown" : "")} />
-              当前登录 <strong title={currentName}>{currentName}</strong>
+              当前登录 <strong className={!activeAccount?.alias && currentName.includes("@") ? "email-title" : undefined}
+                title={currentName}>{currentName}</strong>
             </div>
           </div>
           <div className="top-actions">
@@ -1396,7 +1410,10 @@ export default function App() {
         {(vaultNotice || vaultError || error) && (
           <section className={`notice-bar ${vaultError || error ? "error" : ""}`}>
             <span>{vaultError || error ? "!" : "✓"}</span>
-            <p>{vaultError?.message ?? error ?? vaultNotice}</p>
+            <p>{vaultError?.message ?? error ?? (typeof vaultNotice === "string" ? vaultNotice : vaultNotice?.message)}</p>
+            {!vaultError && !error && addedAccount && !addedAccount.alias && (
+              <button disabled={operationBusy || readOnly} onClick={() => openAlias(addedAccount)}>设置别名</button>
+            )}
             {vaultError ? (
               <button onClick={() => setVaultError(null)}>关闭提示</button>
             ) : (
@@ -1441,7 +1458,8 @@ export default function App() {
                 <input
                   aria-label="搜索账号"
                   type="search"
-                  placeholder="账号或工作区"
+                  placeholder="别名或邮箱"
+                  title="搜索别名、邮箱或工作区"
                   value={org.search}
                   onChange={(e) => org.setSearch(e.target.value)}
                 />
@@ -1511,7 +1529,12 @@ export default function App() {
                         </div>
                         <div>
                           <div className="account-title">
-                            <h3>{account.label}</h3>
+                            <h3 className={account.alias ? undefined : "email-title"}
+                              title={account.alias && account.email ? account.email : account.label}>{account.label}</h3>
+                            <button className="alias-edit" title="设置别名" aria-label={`设置 ${account.label} 的别名`}
+                              disabled={blocked} onClick={() => openAlias(account)}>
+                              <Icon name="pencil" size={14} />
+                            </button>
                             {savedAccounts.some((a) => a.id !== account.id && a.label === account.label) && (
                               <span className="identity-hint">…{shortCode(account.id, savedAccounts)}</span>
                             )}
@@ -1623,15 +1646,9 @@ export default function App() {
                                   <span>仅切换账号</span>
                                 </button>
                               )}
-                              <button
-                                onClick={() => {
-                                  setOpenMenu(null);
-                                  setRenameValue(account.label);
-                                  setDialog({ type: "rename", account });
-                                }}
-                              >
+                              <button onClick={() => openAlias(account)}>
                                 <Icon name="pencil" />
-                                <span>重命名</span>
+                                <span>设置别名</span>
                               </button>
                               <button
                                 onClick={() => {

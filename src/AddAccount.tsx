@@ -79,6 +79,7 @@ function JsonImport({ onImported, onClose, onBack, onReselect, busy, setBusy }: 
   const [dragging, setDragging] = useState(false);
   const [preview, setPreview] = useState<Preview>();
   const [selected, setSelected] = useState<number[]>([]);
+  const [aliases, setAliases] = useState<Record<number, string>>({});
   const [error, setError] = useState("");
   const [progress, setProgress] = useState("");
   const [finished, setFinished] = useState(false);
@@ -166,6 +167,7 @@ function JsonImport({ onImported, onClose, onBack, onReselect, busy, setBusy }: 
         setProgress(`正在验证 ${position + 1} / ${indices.length}`);
         const result = await invoke<Outcome>("confirm_json_import", {
           requestId: request.current, revision: preview.revision, index,
+          label: aliases[index]?.trim() || null,
         });
         updated[index] = { ...updated[index], status: result.status, retryable: result.retryable, message: result.message };
         setPreview({ ...preview, rows: [...updated] });
@@ -231,7 +233,15 @@ function JsonImport({ onImported, onClose, onBack, onReselect, busy, setBusy }: 
                   <input type="checkbox" aria-label={`导入第 ${index + 1} 份`} checked={selected.includes(index)}
                     disabled={busy} onChange={(e) => setSelected(e.target.checked ? [...selected, index].sort((a,b) => a-b) : selected.filter((i) => i !== index))} />
                 ) : <Icon name={row.status === "imported" ? "check" : "list"} />}
-                <span><strong>{row.email ?? row.source}</strong>{row.email && <small>{row.source}</small>}</span>
+                <span>
+                  <strong>{row.email ?? row.source}</strong>{row.email && <small>{row.source}</small>}
+                  {row.status === "ready" && !finished && (
+                    <input className="import-alias" aria-label={`第 ${index + 1} 份别名`}
+                      placeholder="别名（可选）" maxLength={80} disabled={busy || !selected.includes(index)}
+                      value={aliases[index] ?? ""}
+                      onChange={(e) => setAliases({ ...aliases, [index]: e.target.value })} />
+                  )}
+                </span>
                 <span>{working === index ? "正在验证…" : finished && row.status === "ready"
                   ? interrupted && selected.includes(index) ? "未完成" : "已跳过"
                   : row.message}</span>

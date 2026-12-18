@@ -39,6 +39,7 @@ export const accounts = [
   { id: a, label: '测试账号 A', email: 'a***@example.com', planType: 'plus', importedAt: 1 },
   { id: b, label: '测试账号 B', email: 'b***@example.com', planType: 'plus', importedAt: 1 },
 ];
+if (scenario === "aliases") accounts[0].label = accounts[0].email;
 if (scenario === "same-name") {
   Object.assign(accounts[1], {id:'b'.repeat(18)+'aaaaaa',label:accounts[0].label,email:accounts[0].email});
 }
@@ -47,7 +48,8 @@ export function snapshot(id, old = false) {
   const now = Math.floor(Date.now()/1000);
   const subscription = scenario && scenario !== 'online-subscription' ? null :
     {until: now + (id === a ? 3600 * 52 : -86400), checkedAt: now - 172800};
-  return { accountId: id, account: { accountType: 'chatgpt', email: id === a ? 'a***@example.com' : 'b***@example.com', planType: 'plus', subscription },
+  const displayEmail = id === a ? 'alice.work+project.long.address@example.com' : id === b ? 'ben@example.com' : 'chris@example.com';
+  return { accountId: id, account: { accountType: 'chatgpt', displayEmail, email: id === a ? 'a***@example.com' : 'b***@example.com', planType: 'plus', subscription },
     primary: { usedPercent: id === a ? state.renewed ? 10 : 30 : 60, remainingPercent: id === a ? state.renewed ? 90 : 70 : 40, windowDurationMins: 300, resetsAt: Math.floor(Date.now() / 1000) + 3600 },
     secondary: null, rateLimitReachedType: null, resetCreditsAvailable: 2, capturedAt: Math.floor(Date.now() / 1000) - (old ? 1900 : 0) };
 }
@@ -77,6 +79,7 @@ export async function invoke(command, args = {}) {
       await login(args);
       if (scenario === 'saving-login' || scenario === 'cleanup-login') {
         const added = { ...accounts[1], label:'测试账号 C', email:'c***@example.com', id:'cccccccccccccccccccccccc' };
+        if (scenario === 'saving-login') added.label = added.email;
         accounts.push(added);
         return {account:added, currentAuthUpdated:false, cleanupPending:scenario === 'cleanup-login'};
       }
@@ -109,8 +112,13 @@ export async function invoke(command, args = {}) {
       state.jsonConfirmed.push(args.index);
       if (firstFailure) return { status:'failed', message:'网络异常', retryable:true, usage:null };
       const id = args.index === 0 ? 'file-c' : 'file-d';
-      accounts.push({ ...accounts[0], id, label:'备份账号 ' + id, email:'c***@example.test' });
+      accounts.push({ ...accounts[0], id, label:args.label || '备份账号 ' + id, email:'c***@example.test' });
       return { status:'imported', message:'已导入', retryable:false, usage:snapshot(id) };
+    }
+    case 'rename_saved_account': {
+      const account = accounts.find(a => a.id === args.accountId);
+      account.label = args.label || account.email;
+      return { ...account, isActive: false };
     }
     case 'delete_saved_account':
       if (args.accountId === state.active || args.accountId !== accounts[1].id) throw "错误的删除目标";
@@ -615,6 +623,43 @@ try {
       "同名同邮箱且短码冲突时，紧凑确认显示工作区和加长短码");
     await page.keyboard.press("Escape");
     await page.getByRole("button", {name:"详细视图"}).click();
+    await page.goto(`${base}/?scenario=aliases`);
+    await settled();
+    const fullEmail = "alice.work+project.long.address@example.com";
+    await page.getByRole("button", {name:"紧凑列表"}).click();
+    await row(fullEmail).locator("h3").hover();
+    await capture("aliases");
+    check(await row(fullEmail).locator("h3").evaluate(el => el.scrollWidth <= el.clientWidth && document.documentElement.scrollWidth <= innerWidth)
+      && await page.evaluate(() => window.__hubTest.state.tray.label === "alice.work+project.long.address@example.com"),
+      "无别名时紧凑卡片显示完整邮箱，托盘同步");
+    await row(fullEmail).locator(".alias-edit").click();
+    const aliasInput = page.locator(".dialog-field input");
+    check(await aliasInput.inputValue() === "", "默认名称不填入别名编辑框");
+    await aliasInput.fill("  工作主号  ");
+    await aliasInput.press("Enter");
+    await row("工作主号").waitFor();
+    await page.getByRole("button", {name:"刷新全部"}).click();
+    await settled();
+    check(await row("工作主号").locator("h3").getAttribute("title") === "a***@example.com"
+      && await page.evaluate(() => window.__hubTest.state.tray.label === "工作主号"),
+      "别名跨刷新保留，悬停显示脱敏邮箱，托盘使用别名");
+    for (const query of ["工作主号", "alice.work"]) {
+      await page.getByRole("searchbox").fill(query);
+      await settled(1);
+      check(await row("工作主号").isVisible(), "支持搜索 " + query);
+    }
+    await page.getByRole("searchbox").fill("");
+    await row("工作主号").locator(".menu-trigger").click();
+    await row("工作主号").getByRole("button", {name: "设置别名", exact:true}).click();
+    await aliasInput.fill("取消编辑");
+    await aliasInput.press("Escape");
+    await row("工作主号").locator(".alias-edit").click();
+    check(await aliasInput.inputValue() === "工作主号", "Esc 取消后保留旧别名");
+    await aliasInput.fill("");
+    await page.getByRole("button", {name: "清除别名"}).click();
+    await row(fullEmail).waitFor();
+    check(await row(fullEmail).locator(".active-badge").isVisible(), "清空恢复完整邮箱并保留当前账号状态");
+    await page.getByRole("button", {name:"详细视图"}).click();
     await page.goto(`${base}/?scenario=vault-issue`);
     await settled();
     check((await row("测试账号 B").innerText()).includes("加密文件缺失") &&
@@ -667,6 +712,7 @@ try {
     await pickFiles.click();
     await adder.getByText("已保存相同授权").waitFor();
     check(await adder.getByRole("checkbox").count() === 3, "多选文件预览排除已保存和损坏项");
+    await adder.getByLabel("第 1 份别名").fill("旧预览");
     await adder.getByRole("button", { name: "重新选择" }).click();
     await page.waitForFunction(() => window.__hubTest.state.listeners.get("json-import-drop")?.size === 1);
     await page.evaluate(() => {
@@ -675,6 +721,9 @@ try {
     });
     await adder.getByText("已保存相同授权").waitFor();
     await adder.getByRole("checkbox", { name: "导入第 5 份" }).uncheck();
+    check(await adder.getByLabel("第 1 份别名").inputValue() === "", "重新选择不会沿用上一批别名");
+    await adder.getByLabel("第 1 份别名").fill("  备份一  ");
+    await adder.getByLabel("第 4 份别名").fill("备份四");
     check(await page.evaluate(() => window.__hubTest.state.jsonRead.at(-1) === "drop"), "原生拖拽和文件选择复用预览");
     if (process.env.HUB_PREVIEW) await page.screenshot({path: process.env.HUB_PREVIEW + "/review.png"});
     await adder.getByRole("button", {name:"确认导入"}).click();
@@ -687,7 +736,8 @@ try {
     check(await page.evaluate(() => {
       const {state,a} = window.__hubTest;
       return state.active === a && state.jsonConfirmed.join() === "0,3,3" && state.currentQueries === 1 && state.savedQueries === 1;
-    }) && (await row("备份账号 file-c").locator(".quota-heading strong").first().innerText()) === "40%", "只重试网络失败项，成功直接显示验证额度，不切换或重查旧账号");
+    }) && (await row("备份一").locator(".quota-heading strong").first().innerText()) === "40%" &&
+      await row("备份四").isVisible(), "只重试网络失败项，保留各自别名并直接显示验证额度，不切换或重查旧账号");
     for (const expiredIndex of [0,3]) {
       await page.goto(`${base}/?scenario=expired-import`);
       await settled();
@@ -877,6 +927,11 @@ try {
       const {state,b}=window.__hubTest;
       return state.currentQueries === 1 && state.savedIds.length === 2 && state.savedIds[0] === b && state.savedIds[1].startsWith("ccc");
     }), "新增账号后只查询该账号，旧账号不参与刷新");
+    await page.locator(".notice-bar").getByRole("button", {name:"设置别名"}).click();
+    await aliasInput.fill("网页新增");
+    await aliasInput.press("Enter");
+    await row("网页新增").waitFor();
+    check(await row("网页新增").isVisible(), "网页登录成功可从提示直接设置新账号别名");
 
     for (const scenario of ["cleanup-login","cleanup-reauth"]) {
       await page.goto(`${base}/?scenario=${scenario}`);

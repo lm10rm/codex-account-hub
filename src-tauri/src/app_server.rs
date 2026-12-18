@@ -836,10 +836,9 @@ mod tests {
             "rateLimitResetCredits": { "availableCount": 3 }
         });
         let snapshot = to_snapshot(&account, &usage);
-        assert_eq!(
-            snapshot.account.unwrap().email.as_deref(),
-            Some("a***@example.com")
-        );
+        let account = snapshot.account.unwrap();
+        assert_eq!(account.email.as_deref(), Some("a***@example.com"));
+        assert_eq!(account.display_email.as_deref(), Some("alice@example.com"));
         assert_eq!(snapshot.primary.unwrap().remaining_percent, Some(37.0));
         assert_eq!(snapshot.reset_credits_available, Some(3));
     }

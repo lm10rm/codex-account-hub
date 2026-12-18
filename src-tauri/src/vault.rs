@@ -284,19 +284,21 @@ pub fn isolated_account_id(home: &Path) -> Result<String, String> {
     current_account_id(home.to_str().ok_or("认证目录不是有效路径")?)
 }
 
+fn alias(value: &str) -> Result<Option<String>, String> {
+    let value = value.trim();
+    if value.chars().count() > 80 || value.chars().any(char::is_control) {
+        return Err("账号别名限单行，最多 80 个字符".into());
+    }
+    Ok((!value.is_empty()).then(|| value.to_owned()))
+}
+
 pub fn rename_account(
     data_dir: &Path,
     account_id: &str,
     label: &str,
 ) -> Result<SavedAccount, String> {
     validate_account_id(account_id)?;
-    let label = label.trim();
-    if label.is_empty() {
-        return Err("账号名称不能为空".to_string());
-    }
-    if label.chars().count() > 80 {
-        return Err("账号名称不能超过 80 个字符".to_string());
-    }
+    let label = alias(label)?;
 
     let mut index = read_index(data_dir)?;
     let account = index
@@ -308,7 +310,8 @@ pub fn rename_account(
         return Err("待核验账号暂不能修改".into());
     }
     check_storage(data_dir, account)?;
-    account.label = label.to_string();
+    account.label =
+        label.unwrap_or_else(|| account.email.clone().unwrap_or_else(|| "Codex 账号".into()));
     let updated = account.clone();
     write_index(data_dir, &index)?;
     Ok(updated)
@@ -755,8 +758,9 @@ pub(crate) fn import_new_backup(
     data_dir: &Path,
     auth: &[u8],
     account: AccountInfo,
+    label: Option<String>,
 ) -> Result<SavedAccount, String> {
-    store_auth(data_dir, auth, Some(account), None, true)
+    store_auth(data_dir, auth, Some(account), label, true)
 }
 
 fn store_auth(
@@ -781,14 +785,12 @@ fn store_auth(
         .and_then(|value| value.plan_type.clone())
         .or_else(|| existing.as_ref().and_then(|value| value.plan_type.clone()));
     let default_label = email.clone().unwrap_or_else(|| "Codex 账号".to_string());
-    let requested_label = label
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
-    let existing_label = existing.as_ref().map(|value| value.label.clone());
+    let requested_label = alias(label.as_deref().unwrap_or_default())?;
+    let existing_label = existing
+        .as_ref()
+        .filter(|a| a.label != a.email.as_deref().unwrap_or("Codex 账号"))
+        .map(|a| a.label.clone());
     let clean_label = requested_label.or(existing_label).unwrap_or(default_label);
-    if clean_label.chars().count() > 80 {
-        return Err("账号名称不能超过 80 个字符".to_string());
-    }
 
     let saved = SavedAccount {
         id: id.clone(),

@@ -386,7 +386,13 @@ fn check_new(dir: &Path, home: &str, key: &str, auth: &[u8]) -> Result<(), Outco
     Ok(())
 }
 
-async fn install<F, Fut>(dir: &Path, home: &str, auth: &[u8], verify: F) -> Outcome
+async fn install<F, Fut>(
+    dir: &Path,
+    home: &str,
+    auth: &[u8],
+    label: Option<String>,
+    verify: F,
+) -> Outcome
 where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = Result<UsageSnapshot, String>>,
@@ -424,7 +430,7 @@ where
             return Err(Outcome::failed("验证结果与预览身份不一致，已停止保存"));
         }
         check_new(dir, home, &before.key, &after)?;
-        vault::import_new_backup(dir, &after, account)
+        vault::import_new_backup(dir, &after, account, label)
             .map_err(|_| Outcome::failed("加密保存失败，请检查本机账号和目录权限"))?;
         Ok(usage)
     }
@@ -454,6 +460,7 @@ pub async fn confirm_json_import(
     request_id: String,
     revision: u32,
     index: usize,
+    label: Option<String>,
     operation: tauri::State<'_, OperationState>,
     state: tauri::State<'_, Imports>,
 ) -> Result<Outcome, String> {
@@ -463,7 +470,7 @@ pub async fn confirm_json_import(
         .await
         .map_err(|_| "无法使用 Codex，请检查安装后重试")?;
     let auth = state.load(&request_id, revision, index)?;
-    let outcome = install(&dir, &runtime.codex_home, &auth, |path| async move {
+    let outcome = install(&dir, &runtime.codex_home, &auth, label, |path| async move {
         app_server::query_usage_owned(&runtime.codex_path, &path, true, false).await
     })
     .await;

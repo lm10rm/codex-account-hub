@@ -155,6 +155,9 @@ button:disabled {
   white-space: nowrap;
   overflow: hidden;
 }
+.active-line strong.email-title {
+  max-width: min(31vw, 420px);
+}
 .status-dot {
   box-shadow: 0 0 0 3px var(--accent-soft);
   margin: 0 2px 0 3px;
@@ -516,6 +519,39 @@ button:disabled {
 }
 .account-title .identity-hint {
   flex-shrink: 0;
+}
+.account-title {
+  flex-wrap: wrap;
+  gap: 3px 5px;
+}
+.account-title h3 {
+  max-width: calc(100% - 27px);
+}
+.active-line strong.email-title,
+.account-title h3.email-title,
+.notice-bar p {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.alias-edit {
+  display: grid;
+  place-items: center;
+  flex: 0 0 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  color: var(--muted);
+  background: transparent;
+  opacity: 0;
+}
+.account-identity:hover .alias-edit:enabled,
+.alias-edit:focus-visible {
+  opacity: 1;
+}
+.alias-edit:hover {
+  color: var(--accent);
+  background: var(--accent-soft);
 }
 .notice-bar,
 .account-error,

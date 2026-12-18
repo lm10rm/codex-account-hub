@@ -30,6 +30,8 @@ pub struct UsageSnapshot {
 pub struct AccountInfo {
     pub account_type: Option<String>,
     pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_email: Option<String>,
     pub workspace_name: Option<String>,
     pub plan_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -168,12 +170,21 @@ pub fn to_snapshot(account_result: &Value, usage_result: &Value) -> UsageSnapsho
     let account = account_result
         .get("account")
         .filter(|v| v.is_object())
-        .map(|value| AccountInfo {
-            account_type: string(value, &["type"]),
-            email: string(value, &["email"]).map(|email| redact_email(&email)),
-            workspace_name: string(value, &["workspaceName", "workspace_name"]),
-            plan_type: string(value, &["planType", "plan_type"]),
-            subscription: None,
+        .map(|value| {
+            let email = string(value, &["email"]);
+            AccountInfo {
+                account_type: string(value, &["type"]),
+                email: email.as_deref().map(redact_email),
+                display_email: email.filter(|s| {
+                    !s.chars().any(char::is_whitespace)
+                        && s.split_once('@').is_some_and(|(name, domain)| {
+                            !name.is_empty() && !domain.is_empty() && !domain.contains('@')
+                        })
+                }),
+                workspace_name: string(value, &["workspaceName", "workspace_name"]),
+                plan_type: string(value, &["planType", "plan_type"]),
+                subscription: None,
+            }
         });
     let reported = |camel: &str, snake: &str| {
         [account_result, &account_result["account"], usage_result]

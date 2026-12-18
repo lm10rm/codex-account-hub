@@ -6,9 +6,22 @@ import ts from "typescript";
 // Transpile the production helpers so the suite also runs on Node 22 without TS flags.
 const source = await readFile(new URL("../src/dashboard-state.ts", import.meta.url), "utf8");
 const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext } });
-const { parseAutoRefresh, snapshotForAccount, isSnapshotStale, quotaAlert, lowQuota, shareQuery, runLimited } = await import(
+const { displayAccount, parseAutoRefresh, snapshotForAccount, isSnapshotStale, quotaAlert, lowQuota, shareQuery, runLimited } = await import(
   `data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`
 );
+
+test("default labels use only the matching full email and preserve existing aliases", () => {
+  const email = "a***@example.test";
+  const saved = { id: "a", email, label: email };
+  const snapshot = { accountId: "a", account: { displayEmail: "alice@example.test" } };
+  assert.equal(displayAccount(saved, snapshot).label, "alice@example.test");
+  assert.equal(displayAccount(saved, snapshot).alias, "");
+  assert.equal(displayAccount({ ...saved, email: null, label: "Codex 账号" }, snapshot).label, "alice@example.test");
+  assert.equal(displayAccount(saved, { ...snapshot, accountId: "b" }).label, email);
+  assert.equal(displayAccount(saved, null).label, email);
+  assert.equal(displayAccount({ ...saved, label: "项目组" }, snapshot).label, "项目组");
+  assert.equal(saved.label, email);
+});
 
 test("first launch defaults to 10 minutes while explicitly disabled stays disabled", () => {
   assert.equal(parseAutoRefresh(null), 10);
