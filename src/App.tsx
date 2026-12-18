@@ -154,6 +154,7 @@ function formatCapturedAt(timestamp: number | null) {
 
 // The old theme key also stored automatic OS choices. Only persist explicit selections now.
 const THEME_KEY = "codex-account-hub-theme-choice";
+const LAYOUT_KEY = "hub-layout-choice";
 
 function ExitActions({
   busy,
@@ -337,7 +338,7 @@ function ConfirmDialog({
 }
 
 export default function App() {
-  const [compact, setCompact] = useState(() => localStorage.getItem("hub-layout") === "compact");
+  const [compact, setCompact] = useState(() => localStorage.getItem(LAYOUT_KEY) !== "detail");
   const [filter, setFilter] = useState<"all" | "low" | "issue">("all");
   const [theme, setTheme] = useState<Theme>(() => localStorage.getItem(THEME_KEY) === "dark" ? "dark" : "light");
   function chooseTheme(next: Theme) {
@@ -1489,7 +1490,7 @@ export default function App() {
               </select>
 
               <div className="layouts">
-                {[false, true].map((small) => (
+                {[true, false].map((small) => (
                   <button
                     key={String(small)}
                     aria-pressed={compact === small}
@@ -1497,7 +1498,7 @@ export default function App() {
                     aria-label={small ? "紧凑列表" : "详细视图"}
                     onClick={() => {
                       setCompact(small);
-                      localStorage.setItem("hub-layout", small ? "compact" : "detail");
+                      localStorage.setItem(LAYOUT_KEY, small ? "compact" : "detail");
                     }}
                   >
                     <Icon name={small ? "list" : "card"} />

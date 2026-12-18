@@ -162,7 +162,7 @@ export async function invoke(command, args = {}) {
     case 'copy_login_url': state.copies.push(args); return;
     case 'get_diagnostics':
       state.diagnosticReads++;
-      return { version: '1.3.2', cli: 'fixture-cli', events: [
+      return { version: '1.3.3', cli: 'fixture-cli', events: [
         { at: Math.floor(Date.now() / 1000), account: '账号 …f0ab12', action: '额度查询', detail: 'account/read · TOKEN_REVOKED' },
       ] };
     case 'export_diagnostics': return 'downloads/test-diagnostics.json';
@@ -361,12 +361,25 @@ try {
   await page.goto(base, { waitUntil: "commit" });
   await settled();
   check(await page.evaluate(() => document.documentElement.dataset.theme === "light"), "系统深色时首次启动仍默认日间模式");
-  await page.evaluate(() => localStorage.setItem("codex-account-hub-theme", "dark"));
+  const compactButton = page.getByRole("button", { name: "紧凑列表" });
+  const detailButton = page.getByRole("button", { name: "详细视图" });
+  check(await compactButton.getAttribute("aria-pressed") === "true" && await page.locator(".compact").isVisible()
+    && (await compactButton.boundingBox()).x < (await detailButton.boundingBox()).x, "首次默认紧凑列表，切换按钮左紧凑右详细");
+  await page.evaluate(() => {
+    localStorage.setItem("codex-account-hub-theme", "dark");
+    localStorage.setItem("hub-layout", "detail");
+  });
   await page.reload();
   await settled();
   check(await page.evaluate(() => document.documentElement.dataset.theme === "light" &&
     !localStorage.getItem("codex-account-hub-theme-choice")), "升级时忽略旧版自动保存的深色，默认日间模式");
   await page.emulateMedia({ colorScheme: "light" });
+  check(await page.locator(".compact").isVisible(), "从旧版详细视图升级后首次打开紧凑列表");
+  await detailButton.click();
+  await page.reload();
+  await settled();
+  check(await detailButton.getAttribute("aria-pressed") === "true" && !await page.locator(".compact").count(),
+    "手动切换详细视图后重启保留选择");
   const settings = async () => page.getByRole("button", { name: "设置", exact: true }).click();
   const closePanel = async () =>
     page.getByRole("dialog").getByRole("button", { name: "关闭", exact: true }).click();
