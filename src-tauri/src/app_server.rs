@@ -27,6 +27,31 @@ pub async fn diagnose(codex_path: &str) -> Result<(), String> {
     result
 }
 
+pub async fn login(
+    codex_path: &str,
+    home: &str,
+    session: &crate::login::Session,
+    notify: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let dir = std::path::Path::new(home);
+    let mut server = AppServerProcess::start(codex_path, home).await?;
+    if let Err(error) = server
+        .child
+        .id()
+        .ok_or_else(|| "登录进程已退出".to_string())
+        .and_then(|pid| crate::recovery::record_child(dir, pid))
+    {
+        server.stop().await?;
+        return Err(error);
+    }
+
+    let result = server.login(home, session, notify).await;
+    // Release the callback port and finish writing auth.json before verification.
+    server.stop().await?;
+    crate::recovery::clear_child(dir)?;
+    result
+}
+
 pub async fn query_usage_owned(
     codex_path: &str,
     codex_home: &str,
@@ -122,6 +147,46 @@ struct AppServerProcess {
 }
 
 impl AppServerProcess {
+    async fn login(
+        &mut self,
+        home: &str,
+        session: &crate::login::Session,
+        notify: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        // App Server's ChatGPT handler sets open_browser=false internally.
+        // There is no openBrowser parameter on the v2 JSON-RPC request.
+        let start = session
+            .wait(async {
+                self.initialize(home).await?;
+                self.send(json!({
+                    "method": "account/login/start",
+                    "id": 2,
+                    "params": { "type": "chatgpt" }
+                }))
+                .await?;
+                self.wait_for_result(2).await
+            })
+            .await??;
+        let (login_id, url) = crate::login::parse_start(&start)?;
+        let result = session
+            .authorize(login_id, url, &mut self.lines, notify)
+            .await;
+        if result.is_err() {
+            // Also stop the isolated child if the server ignores cancellation.
+            let _ = timeout(Duration::from_secs(1), async {
+                self.send(json!({
+                    "method": "account/login/cancel",
+                    "id": 3,
+                    "params": { "loginId": login_id }
+                }))
+                .await?;
+                self.wait_for_result(3).await
+            })
+            .await;
+        }
+        result
+    }
+
     async fn start(codex_path: &str, codex_home: &str) -> Result<Self, String> {
         let mut child = Command::new(codex_path)
             .args(["app-server", "--stdio"])
@@ -187,7 +252,9 @@ impl AppServerProcess {
         id: &crate::identity::Identity,
         mode: Read,
     ) -> Result<UsageSnapshot, String> {
-        self.initialize(home).await?;
+        self.initialize(home)
+            .await
+            .map_err(|e| format!("initialize · {e}"))?;
 
         self.send(json!({
             "method": "account/read",
@@ -195,7 +262,10 @@ impl AppServerProcess {
             "params": { "refreshToken": false }
         }))
         .await?;
-        let account_result = self.wait_for_result(2).await?;
+        let account_result = self
+            .wait_for_result(2)
+            .await
+            .map_err(|e| format!("account/read · {e}"))?;
         check_account(&account_result, id)?;
         if mode == Read::Account {
             return Ok(to_snapshot(&account_result, &Value::Null));
@@ -211,10 +281,11 @@ impl AppServerProcess {
             Err(e) if mode == Read::Background && e == INVALID_PARAMS => {
                 self.send(json!({"method":"account/rateLimits/read","id":4,"params":{}}))
                     .await?;
-                self.wait_for_result(4).await?
+                self.wait_for_result(4).await
             }
-            result => result?,
-        };
+            result => result,
+        }
+        .map_err(|e| format!("account/rateLimits/read · {e}"))?;
 
         verify_report(&usage_result, id)?;
         let snapshot = to_snapshot(&account_result, &usage_result);
@@ -250,12 +321,7 @@ impl AppServerProcess {
                     continue;
                 }
                 if let Some(error) = message.get("error") {
-                    let code = error.get("code").and_then(Value::as_i64);
-                    let text = error
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("未知错误");
-                    return Err(safe_rpc_error(code, text));
+                    return Err(classify_rpc_error(error));
                 }
                 return message
                     .get("result")
@@ -325,16 +391,59 @@ fn check_id(value: &Value, key: &str, expected: &str) -> Result<(), String> {
 
 const INVALID_PARAMS: &str = "Codex 协议不兼容，请求参数不受支持";
 
+// Some App Server versions put the upstream code in error.data. Only
+// classify known fields locally, never surface a provider message or payload.
+fn classify_rpc_error(error: &Value) -> String {
+    let mut text = error["message"].as_str().unwrap_or_default().to_string();
+    let data = &error["data"];
+    for field in [&data["code"], &data["error"]["code"], &data["errorCode"]] {
+        if let Some(code) = field.as_str() {
+            text.push(' ');
+            text.push_str(code);
+        }
+    }
+    for field in [
+        &data["status"],
+        &data["statusCode"],
+        &data["httpStatusCode"],
+    ] {
+        if let Some(status) = field.as_u64() {
+            text.push_str(&format!(" HTTP {status}"));
+        }
+    }
+    safe_rpc_error(error["code"].as_i64(), &text)
+}
+
 fn safe_rpc_error(code: Option<i64>, text: &str) -> String {
     let lower = text.to_ascii_lowercase();
-    if code == Some(401)
+    let status = |n: i64| {
+        code == Some(n)
+            || lower
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|part| part.parse::<i64>() == Ok(n))
+    };
+    if [
+        "token_revoked",
+        "session_revoked",
+        "refresh token was revoked",
+        "refresh_token_invalidated",
+        "token has been revoked",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
+    {
+        "登录失效，授权已撤销，请重新授权".into()
+    } else if lower.contains("refresh_token_expired") || lower.contains("refresh token has expired")
+    {
+        "登录失效，刷新令牌已过期，请重新授权".into()
+    } else if lower.contains("refresh_token_reused")
+        || lower.contains("refresh token was already used")
+    {
+        "登录失效，刷新令牌已使用，请重新授权".into()
+    } else if status(401)
         || [
             "unauthorized",
-            "401",
             "invalid_grant",
-            "refresh_token_reused",
-            "refresh_token_expired",
-            "refresh_token_invalidated",
             "token expired",
             "not logged in",
             "authentication required",
@@ -344,13 +453,17 @@ fn safe_rpc_error(code: Option<i64>, text: &str) -> String {
         .any(|s| lower.contains(s))
     {
         "登录失效，请重新授权".into()
+    } else if status(429) || lower.contains("too many requests") {
+        "请求过于频繁，请稍后重试".into()
+    } else if [500, 502, 503, 504].into_iter().any(status) {
+        "服务暂时不可用，请稍后重试".into()
+    } else if lower.contains("timed out") || lower.contains("timeout") {
+        "App Server 请求超时".into()
     } else if code == Some(-32602) {
         INVALID_PARAMS.into()
     } else if code == Some(-32601) {
         "Codex 协议不兼容，请检查 CLI 版本".into()
     } else if [
-        "timeout",
-        "timed out",
         "network",
         "connection",
         "dns",
@@ -361,6 +474,8 @@ fn safe_rpc_error(code: Option<i64>, text: &str) -> String {
     .any(|s| lower.contains(s))
     {
         "App Server 网络连接失败，请稍后重试".into()
+    } else if code == Some(-32603) {
+        "App Server 请求失败（代码 -32603），未提供明确原因。请稍后重试或查看诊断记录。".into()
     } else {
         format!("App Server 请求失败（代码 {}）", code.unwrap_or_default())
     }
@@ -380,9 +495,119 @@ impl CommandWindowsExt for Command {
     }
 }
 
+#[cfg(all(test, windows))]
+mod login_tests {
+    use super::*;
+    use crate::login::{CANCELLED, LoginState};
+    use std::sync::Arc;
+
+    // A local stdio peer exercises the actual JSON-RPC exchange without a Codex
+    // installation, credentials, network calls, browser or localhost listener.
+    const SERVER: &str = r#"
+    $ErrorActionPreference = 'Stop'
+    [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+    function Read-Request { [Console]::ReadLine() | ConvertFrom-Json }
+    function Send-Response($message) { [Console]::WriteLine(($message | ConvertTo-Json -Compress)) }
+    $init = Read-Request
+    if ($init.method -ne 'initialize') { exit 1 }
+    Send-Response @{id=$init.id; result=@{codexHome=$env:CODEX_HOME}}
+    if ((Read-Request).method -ne 'initialized') { exit 2 }
+    $start = Read-Request
+    if ($start.method -ne 'account/login/start' -or $start.params.type -ne 'chatgpt') { exit 3 }
+    Send-Response @{id=$start.id; result=@{type='chatgpt'; loginId='server-id'; authUrl='https://auth.openai.com/oauth/authorize?state=fake'}}
+    if ($env:FIXTURE_OUTCOME -eq 'timeout') {
+        Send-Response @{method='account/login/completed'; params=@{loginId='server-id'; success=$false; error='Login timed out'}}
+    }
+    if ($env:FIXTURE_OUTCOME -ne 'success') {
+        $cancel = Read-Request
+        if ($cancel.method -ne 'account/login/cancel' -or $cancel.params.loginId -ne 'server-id') { exit 4 }
+        Send-Response @{id=$cancel.id; result=@{status='canceled'}}
+    } else {
+        Send-Response @{method='account/login/completed'; params=@{loginId='server-id'; success=$true}}
+    }
+    exit 0
+    "#;
+
+    #[test]
+    fn isolated_stdio_login_cancellation_and_expiry_reap_the_fixture_process() {
+        tauri::async_runtime::block_on(async {
+            for outcome in ["success", "cancel", "timeout"] {
+                let temp = tempfile::tempdir().unwrap();
+                let home = temp.path().to_str().unwrap();
+                let mut child = Command::new("powershell.exe")
+                    .args(["-NoProfile", "-NonInteractive", "-Command", SERVER])
+                    .env("CODEX_HOME", home)
+                    .env("FIXTURE_OUTCOME", outcome)
+                    .current_dir(home)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .creation_flags_no_window()
+                    .kill_on_drop(true)
+                    .spawn()
+                    .unwrap();
+                let mut server = AppServerProcess {
+                    _job: crate::child_process::ChildJob::attach(child.id().unwrap()).unwrap(),
+                    stdin: child.stdin.take().unwrap(),
+                    lines: BufReader::new(child.stdout.take().unwrap()).lines(),
+                    child,
+                };
+                let state = Arc::new(LoginState::default());
+                let session = state.begin("request".into()).unwrap();
+                let result = server
+                    .login(home, &session, || {
+                        session.phase("ready")?;
+                        assert!(state.auth_url("request").is_ok());
+                        if outcome == "cancel" {
+                            assert!(state.cancel("request")?);
+                        }
+                        Ok(())
+                    })
+                    .await;
+                assert!(state.auth_url("request").is_err());
+                server.stop().await.unwrap();
+                assert!(server.child.try_wait().unwrap().unwrap().success());
+                match outcome {
+                    "cancel" => assert_eq!(result.unwrap_err(), CANCELLED),
+                    "timeout" => assert!(result.unwrap_err().contains("已过期")),
+                    _ => result.unwrap(),
+                }
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinguishes_revocation_from_generic_rpc_errors() {
+        let err = classify_rpc_error(
+            &json!({"code":-32603,"message":"private","data":{"error":{"code":"token_revoked"}}}),
+        );
+        assert!(err.contains("已撤销") && !err.contains("private"));
+        let err = classify_rpc_error(
+            &json!({"code":-32603,"message":"access token could not be refreshed","data":{"statusCode":503}}),
+        );
+        assert!(err.contains("服务暂时不可用"));
+        for text in [
+            "token_revoked",
+            "Your access token could not be refreshed because your refresh token was revoked.",
+            "refresh token was already used",
+            "refresh_token_expired",
+        ] {
+            assert!(safe_rpc_error(Some(-32603), text).contains("登录失效"));
+        }
+        for (text, label) in [
+            ("HTTP 429", "过于频繁"),
+            ("503", "服务暂时"),
+            ("trace=401234 token-private", "-32603"),
+            ("timeout", "超时"),
+        ] {
+            let err = safe_rpc_error(Some(-32603), text);
+            assert!(err.contains(label) && !err.contains("private"));
+        }
+    }
 
     #[test]
     fn checks_reported_user_workspace_and_sanitizes_failures() {

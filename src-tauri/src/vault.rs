@@ -294,6 +294,94 @@ pub(crate) fn read_optional_auth(codex_home: &str) -> Result<Option<Vec<u8>>, St
     }
 }
 
+fn same_tokens(a: &[u8], b: &[u8]) -> bool {
+    let tokens = |raw: &[u8]| {
+        serde_json::from_slice::<serde_json::Value>(raw)
+            .ok()?
+            .get("tokens")
+            .cloned()
+    };
+    a == b || tokens(a).is_some_and(|v| Some(v) == tokens(b))
+}
+
+pub fn needs_sync(dir: &Path, id: &str, current: &[u8]) -> bool {
+    !load_saved_auth(dir, id).is_ok_and(|saved| same_tokens(&saved, current))
+}
+
+// Only after a successful usage query. A different or unknown session must
+// be confirmed, even when both logins have the same user and workspace.
+pub fn sync_rotation(dir: &Path, home: &str, before: &[u8], after: &[u8]) -> Result<bool, String> {
+    let identity = identity::parse(after)?;
+    if identity.session.is_none() || identity != identity::parse(before)? {
+        return Ok(false);
+    }
+    let saved = load_saved_auth(dir, &identity.key)?;
+    if identity != identity::parse(&saved)? || same_tokens(&saved, after) {
+        return Ok(false);
+    }
+    if !same_tokens(&saved, before) || same_tokens(before, after) {
+        let stamp = |auth: &[u8]| {
+            serde_json::from_slice::<serde_json::Value>(auth)
+                .ok()?
+                .get("last_refresh")
+                .and_then(identity::timestamp)
+        };
+        if !matches!((stamp(&saved),stamp(after)),(Some(a),Some(b)) if b>a) {
+            return Ok(false);
+        }
+    }
+    let _lock = compatibility::commit_lock(home)?;
+    compatibility::writable(home)?;
+    recovery::ensure_no_pending(dir)?;
+    if read_optional_auth(home)?.as_deref() != Some(after)
+        || load_saved_auth(dir, &identity.key)? != saved
+    {
+        return Ok(false);
+    }
+    let row = find_account(dir, &identity.key)?;
+    recovery::ensure_idle(&row.runtime_home(dir))?;
+    if recovery::has_isolated_leftovers(&row.runtime_home(dir)) {
+        return Ok(false);
+    }
+    atomic_write(&encrypted_path(dir, row.storage_id())?, &protect(after)?)?;
+    Ok(true)
+}
+
+pub fn detachable_auth(dir: &Path, home: &str, id: &str) -> Result<Vec<u8>, String> {
+    let auth = read_optional_auth(home)?.ok_or("当前未登录")?;
+    if auth_identity(&auth)? != id {
+        return Err("登录已变化，请刷新后重试".into());
+    }
+    let row = find_account(dir, id)?;
+    if recovery::has_isolated_leftovers(&row.runtime_home(dir)) {
+        return Err("请先检查并恢复隔离目录".into());
+    }
+    if needs_sync(dir, id, &auth) {
+        return Err("当前登录与已保存授权不同，请先更新已保存授权".into());
+    }
+    Ok(auth)
+}
+
+pub fn detach(dir: &Path, home: &str, id: &str, expected: &[u8]) -> Result<(), String> {
+    let _lock = compatibility::commit_lock(home)?;
+    compatibility::writable(home)?;
+    recovery::ensure_no_pending(dir)?;
+    if detachable_auth(dir, home, id)? != expected {
+        return Err("当前登录已变化，未退出".into());
+    }
+    if load_saved_auth(dir, id)? != expected {
+        let row = find_account(dir, id)?;
+        atomic_write(&encrypted_path(dir, row.storage_id())?, &protect(expected)?)?;
+    }
+    if load_saved_auth(dir, id)? != expected {
+        return Err("加密授权回读失败，未退出".into());
+    }
+    #[cfg(windows)]
+    return crate::auth_file::remove_verified(&Path::new(home).join("auth.json"), expected);
+    #[cfg(not(windows))]
+    Err("当前系统不支持本机退出".into())
+}
+
 // A missing/damaged active login must not prevent recovery from the vault.
 // Never import the target's old active credentials over its saved authorization.
 pub fn save_current_before_switch(
@@ -306,6 +394,11 @@ pub fn save_current_before_switch(
         && let Ok(current_id) = auth_identity(&auth)
         && current_id != target_id
     {
+        if list_accounts(data_dir)?.iter().any(|a| a.id == current_id)
+            && needs_sync(data_dir, &current_id, &auth)
+        {
+            return Err("当前登录与已保存授权不同，请先更新已保存授权".into());
+        }
         import_current(data_dir, codex_home, None, None)?;
     }
     Ok(())
@@ -921,6 +1014,70 @@ mod tests {
     const NEW: &[u8] = br#"{"tokens":{"id_token":"test.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF91c2VyX2lkIjoidXNlciJ9fQ.test","access_token":"fixture-renewed","account_id":"fixture-a"}}"#;
     #[cfg(windows)]
     const OTHER: &[u8] = br#"{"tokens":{"id_token":"test.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF91c2VyX2lkIjoidXNlciJ9fQ.test","access_token":"fixture-other","account_id":"fixture-b"}}"#;
+
+    #[cfg(windows)]
+    #[test]
+    fn detach_keeps_only_the_verified_encrypted_login_and_allows_restore() {
+        let fixture = Fixture::new();
+        let main = fixture.home("main", OLD);
+        let home = main.to_str().unwrap();
+        let saved = import_current(&fixture.0, home, None, None).unwrap();
+        let expected = detachable_auth(&fixture.0, home, &saved.id).unwrap();
+        detach(&fixture.0, home, &saved.id, &expected).unwrap();
+        assert!(read_optional_auth(home).unwrap().is_none());
+        assert_eq!(load_saved_auth(&fixture.0, &saved.id).unwrap(), OLD);
+        checked_switch(&fixture.0, &saved.id, home, None).unwrap();
+        assert_eq!(read_optional_auth(home).unwrap().unwrap(), OLD);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn changed_or_unreadable_authorizations_are_not_overwritten_or_detached() {
+        let fixture = Fixture::new();
+        let main = fixture.home("main", OLD);
+        let home = main.to_str().unwrap();
+        let saved = import_current(&fixture.0, home, None, None).unwrap();
+        for altered in [OTHER, NEW, b"broken"] {
+            fs::write(main.join("auth.json"), altered).unwrap();
+            assert!(detach(&fixture.0, home, &saved.id, OLD).is_err());
+            assert_eq!(read_optional_auth(home).unwrap().unwrap(), altered);
+            assert_eq!(load_saved_auth(&fixture.0, &saved.id).unwrap(), OLD);
+        }
+        fs::write(main.join("auth.json"), NEW).unwrap();
+        assert!(save_current_before_switch(&fixture.0, home, "other").is_err());
+        assert_eq!(load_saved_auth(&fixture.0, &saved.id).unwrap(), OLD);
+        fs::write(main.join("auth.json"), OLD).unwrap();
+        fs::write(
+            encrypted_path(&fixture.0, saved.storage_id()).unwrap(),
+            b"invalid",
+        )
+        .unwrap();
+        assert!(detach(&fixture.0, home, &saved.id, OLD).is_err());
+        assert_eq!(read_optional_auth(home).unwrap().unwrap(), OLD);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rotation_requires_same_login_and_never_replaces_another_session() {
+        let fixture = Fixture::new();
+        let first = identity::fixture("user", "work", "one");
+        let main = fixture.home("main", &first);
+        let home = main.to_str().unwrap();
+        let saved = import_current(&fixture.0, home, None, None).unwrap();
+        let other = identity::fixture("user", "work", "two");
+        fs::write(main.join("auth.json"), &other).unwrap();
+        assert!(!sync_rotation(&fixture.0, home, &other, &other).unwrap());
+        assert!(needs_sync(&fixture.0, &saved.id, &other));
+        assert_eq!(load_saved_auth(&fixture.0, &saved.id).unwrap(), first);
+        let mut rotated: serde_json::Value = serde_json::from_slice(&first).unwrap();
+        rotated["tokens"]["access_token"] = "new".into();
+        let new = serde_json::to_vec(&rotated).unwrap();
+        assert!(!sync_rotation(&fixture.0, home, &first, &new).unwrap());
+        fs::write(main.join("auth.json"), &new).unwrap();
+        assert!(sync_rotation(&fixture.0, home, &first, &new).unwrap());
+        assert_eq!(load_saved_auth(&fixture.0, &saved.id).unwrap(), new);
+        assert!(!needs_sync(&fixture.0, &saved.id, &new));
+    }
 
     #[cfg(windows)]
     #[test]

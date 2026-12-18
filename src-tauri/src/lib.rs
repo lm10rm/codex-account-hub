@@ -1,11 +1,14 @@
+mod account_ops;
 mod app_server;
 #[cfg(windows)]
 mod auth_file;
 mod child_process;
 mod codex_desktop;
 mod compatibility;
+mod diagnostics;
 mod identity;
 mod login;
+mod login_browser;
 mod quota;
 mod recovery;
 mod runtime;
@@ -15,12 +18,10 @@ mod vault;
 
 use app_server::UsageSnapshot;
 use runtime::RuntimeInfo;
-use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{Emitter, Manager};
-use tokio::process::Command;
 use usage_cache::UsageCache;
 use vault::SavedAccount;
 
@@ -70,8 +71,8 @@ fn login_phase(
     phase: &'static str,
 ) -> Result<(), String> {
     let progress = session.phase(phase)?;
-    let _ = app.emit("login-progress", progress);
-    Ok(())
+    app.emit("login-progress", progress)
+        .map_err(|_| "无法更新登录界面，请重试".into())
 }
 
 struct OperationState {
@@ -266,6 +267,9 @@ struct AccountList {
     accounts: Vec<SavedAccount>,
     current_account_id: Option<String>,
     access: compatibility::Access,
+    paused_ids: Vec<String>,
+    sync_needed: bool,
+    revision: u64,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -307,6 +311,7 @@ impl From<String> for UsageQueryError {
             "authentication failed",
             "authentication required",
             "invalid_grant",
+            "token_revoked",
             "refresh_token_reused",
             "refresh_token_expired",
             "refresh_token_invalidated",
@@ -314,12 +319,15 @@ impl From<String> for UsageQueryError {
             "access token",
             "登录失效",
             "未登录",
-            "401",
         ]
         .iter()
         .any(|keyword| normalized.contains(keyword))
         {
             ("authentication_required", true)
+        } else if normalized.contains("过于频繁") {
+            ("rate_limited", false)
+        } else if normalized.contains("服务暂时不可用") {
+            ("service", false)
         } else if normalized.contains("超时") || normalized.contains("timeout") {
             ("timeout", false)
         } else if normalized.contains("未找到 codex") || normalized.contains("无法确定 codex home")
@@ -505,22 +513,43 @@ async fn query_current_usage(
     let _guard = operation_state.gate.read().await;
     let runtime = discover_runtime().await?;
     compatibility::writable(&runtime.codex_home)?;
-    let current = vault::current_account_id(&runtime.codex_home)?;
+    let before =
+        vault::read_optional_auth(&runtime.codex_home)?.ok_or_else(|| "当前未登录".to_string())?;
+    let current = vault::auth_identity(&before)?;
     if expected_id.as_ref().is_some_and(|id| id != &current) {
         return Err("查询期间账号已变化，请重新刷新".to_string().into());
     }
     let _query = operation_state.claim(current.clone())?;
-    let snapshot = app_server::query_usage_owned(
+    let history = app.state::<diagnostics::History>();
+    if background.unwrap_or(false) && history.denied(&current, &before) {
+        return Err("登录失效，已暂停自动刷新，请重新授权".to_string().into());
+    }
+    let result = app_server::query_usage_owned(
         &runtime.codex_path,
         &runtime.codex_home,
         false,
         background.unwrap_or(false),
     )
-    .await?;
-    if snapshot.account_id != current {
+    .await
+    .map_err(UsageQueryError::from);
+    let after = vault::read_optional_auth(&runtime.codex_home)?
+        .ok_or_else(|| "查询期间账号已变化，请重新刷新".to_string())?;
+    if result.as_ref().is_ok_and(|s| s.account_id != current)
+        || identity::parse(&after)? != identity::parse(&before)?
+    {
         return Err("查询期间账号已变化，请重新刷新".to_string().into());
     }
+    history.query(
+        &current,
+        "当前账号",
+        Some(if result.is_err() { &before } else { &after }),
+        result.as_ref().err(),
+    );
+    let snapshot = result?;
     if let Ok(data_dir) = app.path().app_data_dir() {
+        if vault::sync_rotation(&data_dir, &runtime.codex_home, &before, &after) == Ok(true) {
+            history.event(Some(&current), "同步授权", "同一登录已自动更新");
+        }
         let _ = usage_cache
             .store(&data_dir, snapshot.account_id.clone(), snapshot.clone())
             .await;
@@ -549,10 +578,40 @@ async fn list_saved_accounts(
     let access = compatibility::inspect(&codex_home);
     let active_id = access.current.clone();
     let mut accounts = vault::list_accounts(&data_dir)?;
+    let history = app.state::<diagnostics::History>();
+    let current = vault::read_optional_auth(&codex_home).ok().flatten();
+    if let Some(id) = active_id.as_deref()
+        && current
+            .as_deref()
+            .and_then(|bytes| vault::auth_identity(bytes).ok())
+            .as_deref()
+            != Some(id)
+    {
+        return Err("读取期间登录已变化，请刷新后重试".into());
+    }
+    let revision = history.observe(current.as_deref());
+    let mut paused_ids = Vec::new();
+    let mut sync_needed = false;
     for account in &mut accounts {
         account.is_active = active_id.as_deref() == Some(account.id.as_str());
+        if account.is_active {
+            if let Some(auth) = current.as_deref() {
+                sync_needed = vault::needs_sync(&data_dir, &account.id, auth);
+                if history.denied(&account.id, auth) {
+                    paused_ids.push(account.id.clone());
+                }
+            }
+        } else if history.has_marker(&account.id)
+            && let Ok(auth) = vault::load_saved_auth(&data_dir, &account.id)
+            && history.denied(&account.id, &auth)
+        {
+            paused_ids.push(account.id.clone());
+        }
     }
     Ok(AccountList {
+        paused_ids,
+        revision,
+        sync_needed,
         accounts,
         current_account_id: active_id,
         access,
@@ -564,15 +623,38 @@ async fn import_current_account(
     app: tauri::AppHandle,
     operation_state: tauri::State<'_, OperationState>,
     label: Option<String>,
+    expected_id: Option<String>,
+    expected_revision: Option<u64>,
 ) -> Result<SavedAccount, String> {
     let _guard = operation_state.gate.write().await;
     let runtime = discover_runtime().await?;
     compatibility::writable(&runtime.codex_home)?;
+    let history = app.state::<diagnostics::History>();
+    let before = vault::read_optional_auth(&runtime.codex_home)?.ok_or("当前未登录")?;
+    let id = vault::auth_identity(&before)?;
+    if expected_id.as_ref() != Some(&id)
+        || expected_revision != Some(history.observe(Some(&before)))
+    {
+        return Err("当前登录已变化，请刷新后重新确认".into());
+    }
     let verified =
-        app_server::verify_account(&runtime.codex_path, &runtime.codex_home, false).await?;
+        app_server::query_usage_owned(&runtime.codex_path, &runtime.codex_home, false, false).await;
+    if let Err(err) = &verified {
+        history.query(
+            &id,
+            "导入校验",
+            Some(&before),
+            Some(&UsageQueryError::from(err.clone())),
+        );
+    }
+    let verified = verified?;
     let _commit = compatibility::commit_lock(&runtime.codex_home)?;
     compatibility::writable(&runtime.codex_home)?;
-    if vault::current_account_id(&runtime.codex_home)? != verified.account_id {
+    let after = vault::read_optional_auth(&runtime.codex_home)?.ok_or("当前登录已变化")?;
+    if id != verified.account_id
+        || identity::parse(&before)? != identity::parse(&after)?
+        || (before != after && identity::parse(&before)?.session.is_none())
+    {
         return Err("当前登录已变化，请重新导入".into());
     }
     let account = verified.account;
@@ -580,7 +662,11 @@ async fn import_current_account(
         .path()
         .app_data_dir()
         .map_err(|error| error.to_string())?;
-    vault::import_current(&data_dir, &runtime.codex_home, account, label)
+    recovery::ensure_no_pending(&data_dir)?;
+    let saved = vault::import_current(&data_dir, &runtime.codex_home, account, label)?;
+    history.query(&id, "导入校验", Some(&after), None);
+    history.event(Some(&id), "导入当前登录", "已保存授权");
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -611,7 +697,9 @@ async fn query_saved_usage(
         return Err("查询期间账号已变化，请重新刷新".to_string().into());
     }
     let _query = operation_state.claim(account_id.clone())?;
+    let history = app.state::<diagnostics::History>();
     let snapshot = query_isolated(
+        &history,
         &runtime,
         &data_dir,
         &account_id,
@@ -634,10 +722,11 @@ async fn add_account_with_login(
     app: tauri::AppHandle,
     operation_state: tauri::State<'_, OperationState>,
     label: Option<String>,
+    auto_close: Option<bool>,
     login_state: tauri::State<'_, Arc<login::LoginState>>,
     request_id: String,
 ) -> Result<SavedAccount, String> {
-    let session = login_state.begin(request_id)?;
+    let session = login_state.begin(request_id.clone())?;
     login_phase(&app, &session, "queued")?;
     let _guard = session.wait(operation_state.gate.write()).await?;
     let runtime = discover_runtime().await?;
@@ -654,7 +743,7 @@ async fn add_account_with_login(
 
     let operation = async {
         login_phase(&app, &session, "waiting")?;
-        run_interactive_login(&runtime.codex_path, &login_home, &session).await?;
+        login::run(&runtime.codex_path, &login_home, &session, &app).await?;
         let home_text = login_home
             .to_str()
             .ok_or_else(|| "隔离登录目录不是有效路径".to_string())?;
@@ -677,15 +766,19 @@ async fn add_account_with_login(
         vault::import_current(&data_dir, home_text, account.account, label)
     }
     .await;
+    account_ops::finish(
+        &app,
+        &request_id,
+        auto_close.unwrap_or(true) || operation.is_err(),
+    );
     let cleanup = recovery::cleanup_login(&login_home).await;
 
-    match (operation, cleanup) {
-        (Ok(account), Ok(())) => Ok(account),
-        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
-        (Err(operation_error), Err(cleanup_error)) => {
-            Err(format!("{operation_error}；{cleanup_error}"))
-        }
+    let history = app.state::<diagnostics::History>();
+    match &operation {
+        Ok(account) => history.event(Some(&account.id), "添加账号", "已保存独立登录"),
+        Err(_) => history.event(None, "添加账号", "已取消或未完成"),
     }
+    combine_operation_and_cleanup(operation, cleanup)
 }
 
 #[tauri::command]
@@ -693,10 +786,11 @@ async fn reauthorize_account(
     app: tauri::AppHandle,
     operation_state: tauri::State<'_, OperationState>,
     account_id: String,
+    auto_close: Option<bool>,
     login_state: tauri::State<'_, Arc<login::LoginState>>,
     request_id: String,
 ) -> Result<ReauthorizationOutcome, String> {
-    let session = login_state.begin(request_id)?;
+    let session = login_state.begin(request_id.clone())?;
     login_phase(&app, &session, "queued")?;
     let _guard = session.wait(operation_state.gate.write()).await?;
     let runtime = discover_runtime().await?;
@@ -715,7 +809,7 @@ async fn reauthorize_account(
 
     let operation = async {
         login_phase(&app, &session, "waiting")?;
-        run_interactive_login(&runtime.codex_path, &login_home, &session).await?;
+        login::run(&runtime.codex_path, &login_home, &session, &app).await?;
         let logged_in_id = vault::isolated_account_id(&login_home)?;
         if logged_in_id != account_id {
             return Err("登录的不是所选账号，已取消覆盖；请用该账号重新登录".to_string());
@@ -747,7 +841,21 @@ async fn reauthorize_account(
         })
     }
     .await;
+    account_ops::finish(
+        &app,
+        &request_id,
+        auto_close.unwrap_or(true) || operation.is_err(),
+    );
     let cleanup = recovery::cleanup_login(&login_home).await;
+    app.state::<diagnostics::History>().event(
+        Some(&account_id),
+        "重新授权",
+        if operation.is_ok() {
+            "已保存新授权"
+        } else {
+            "已取消或未完成"
+        },
+    );
     combine_operation_and_cleanup(operation, cleanup)
 }
 
@@ -784,8 +892,12 @@ async fn delete_saved_account(
         .map_err(|error| error.to_string())?;
     let _commit = compatibility::commit_lock(&runtime.codex_home)?;
     recovery::ensure_no_pending(&data_dir)?;
-    let current_id = vault::current_account_id(&runtime.codex_home)?;
-    vault::delete_account(&data_dir, &account_id, Some(&current_id))?;
+    let current_id = vault::read_optional_auth(&runtime.codex_home)?
+        .as_deref()
+        .map(vault::auth_identity)
+        .transpose()?;
+    vault::delete_account(&data_dir, &account_id, current_id.as_deref())?;
+    app.state::<diagnostics::History>().forget(&account_id);
     app.state::<subscription::Subscriptions>()
         .remove(&data_dir, &account_id);
     let _ = usage_cache.remove(&data_dir, &account_id).await;
@@ -825,11 +937,31 @@ async fn switch_saved_account(
     {
         return Err("此账号已是当前登录，请刷新列表".to_string().into());
     }
+    let history = app.state::<diagnostics::History>();
+    if history.has_marker(&account_id)
+        && history.denied(
+            &account_id,
+            &vault::load_saved_auth(&data_dir, &account_id)?,
+        )
+    {
+        return Err("目标账号授权已失效，请先手动验证或重新授权"
+            .to_string()
+            .into());
+    }
+    if let Some(auth) = expected.as_deref()
+        && let Ok(id) = vault::auth_identity(auth)
+        && vault::list_accounts(&data_dir)?.iter().any(|a| a.id == id)
+        && vault::needs_sync(&data_dir, &id, auth)
+    {
+        return Err("当前登录与已保存授权不同，请先更新已保存授权"
+            .to_string()
+            .into());
+    }
     // Verify the target in isolation *before* asking a live desktop to close.
     let verify = if offline {
         vault::verify_saved_target(&data_dir, &account_id)
     } else {
-        query_isolated(&runtime, &data_dir, &account_id, false)
+        query_isolated(&history, &runtime, &data_dir, &account_id, false)
             .await
             .and_then(|snapshot| {
                 if snapshot.account_id == account_id {
@@ -889,6 +1021,15 @@ async fn switch_saved_account(
         }
         return Err(error);
     }
+    history.event(
+        Some(&account.id),
+        "切换账号",
+        if offline {
+            "本机切换，未在线验证"
+        } else {
+            "已验证并切换"
+        },
+    );
     let Some(closed) = closed else {
         return Ok(SwitchOutcome {
             account,
@@ -915,17 +1056,29 @@ async fn switch_saved_account(
 }
 
 async fn query_isolated(
+    history: &diagnostics::History,
     runtime: &RuntimeInfo,
     data_dir: &std::path::Path,
     account_id: &str,
     background: bool,
 ) -> Result<UsageSnapshot, String> {
+    if background
+        && history.has_marker(account_id)
+        && history.denied(account_id, &vault::load_saved_auth(data_dir, account_id)?)
+    {
+        return Err("登录失效，已暂停自动刷新，请重新授权".into());
+    }
     let home = vault::prepare_isolated_home(data_dir, account_id)?;
     let path = home.to_str().ok_or("隔离运行目录不是有效路径")?;
+    // Preparing the isolated home can recover a rotation interrupted on a previous run.
+    let auth = vault::read_optional_auth(path).ok().flatten();
     let result = app_server::query_usage_owned(&runtime.codex_path, path, true, background).await;
     let cleanup = vault::finish_isolated_home(data_dir, account_id, &home)
         .and_then(|_| recovery::cleanup_codex_temps(&home).map(|_| ()));
-    combine_operation_and_cleanup(result, cleanup)
+    let outcome = combine_operation_and_cleanup(result, cleanup);
+    let error = outcome.as_ref().err().cloned().map(UsageQueryError::from);
+    history.query(account_id, "已保存账号", auth.as_deref(), error.as_ref());
+    outcome
 }
 
 fn create_login_home(data_dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
@@ -952,63 +1105,6 @@ fn combine_operation_and_cleanup<T>(
         (Err(operation_error), Err(cleanup_error)) => {
             Err(format!("{operation_error}；{cleanup_error}"))
         }
-    }
-}
-
-async fn run_interactive_login(
-    codex_path: &str,
-    login_home: &std::path::Path,
-    session: &login::Session,
-) -> Result<(), String> {
-    let mut command = Command::new(codex_path);
-    command
-        .arg("login")
-        .env("CODEX_HOME", login_home)
-        .current_dir(login_home)
-        .env_remove("OPENAI_API_KEY")
-        .env_remove("CODEX_API_KEY")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    command.creation_flags_no_window();
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("无法启动 Codex 官方登录：{error}"))?;
-
-    let _job = match child_process::ChildJob::attach(child.id().ok_or("登录进程已退出")?) {
-        Ok(job) => job,
-        Err(error) => {
-            let _ = child.kill().await;
-            return Err(error);
-        }
-    };
-
-    if let Err(error) = recovery::record_child(login_home, child.id().ok_or("登录进程已退出")?)
-    {
-        let _ = child.kill().await;
-        return Err(error);
-    }
-    let result = session
-        .wait_child(&mut child, Duration::from_secs(600))
-        .await;
-    if child.try_wait().ok().flatten().is_some() {
-        recovery::clear_child(login_home)?;
-    }
-    result
-}
-
-trait LoginCommandWindowsExt {
-    fn creation_flags_no_window(&mut self) -> &mut Self;
-}
-
-impl LoginCommandWindowsExt for Command {
-    fn creation_flags_no_window(&mut self) -> &mut Self {
-        #[cfg(windows)]
-        {
-            self.creation_flags(0x08000000);
-        }
-        self
     }
 }
 
@@ -1120,6 +1216,7 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main_window(app);
         }))
+        .manage(account_ops::Browser::default())
         .manage(OperationState::default())
         .manage(Arc::new(login::LoginState::default()))
         .setup(|app| {
@@ -1128,6 +1225,8 @@ pub fn run() {
                 &data_dir,
                 runtime::codex_home(),
             ))));
+            app.manage(diagnostics::History::load(&data_dir));
+            let _ = login_browser::cleanup(&data_dir);
             app.manage(UsageCache::load(&data_dir));
             app.manage(subscription::Subscriptions::load(&data_dir));
             setup_tray(app)?;
@@ -1148,6 +1247,12 @@ pub fn run() {
             recovery_status,
             retry_recovery,
             cancel_login,
+            account_ops::open_login_browser,
+            account_ops::copy_login_url,
+            account_ops::cleanup_login_browsers,
+            account_ops::detach_account,
+            diagnostics::get_diagnostics,
+            diagnostics::export_diagnostics,
             restart_codex,
             update_tray_current_account,
             notify_quota,

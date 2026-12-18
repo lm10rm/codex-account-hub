@@ -45,6 +45,7 @@ impl From<String> for ExitError {
 #[derive(Debug, PartialEq)]
 pub enum Action {
     Restart,
+    Detach { account_id: String },
     Switch { account_id: String, offline: bool },
 }
 

@@ -5,6 +5,7 @@ import type { SavedAccount } from "./types";
 import type { AutoRefreshMinutes } from "./dashboard-state";
 import { Icon } from "./Icon";
 import { Updates } from "./Updates";
+import { LoginSettings } from "./LoginFlow";
 
 type Close = { close: () => void };
 export function Panel({ title, children, close }: { title: string; children: ReactNode } & Close) {
@@ -171,6 +172,7 @@ export function Settings({
           </button>
         )}
       </div>
+      <LoginSettings />
       <Updates />
       {org.writeError && <p role="alert">本地存储不可写，本次设置或历史变更可能未保存。</p>}
     </Panel>

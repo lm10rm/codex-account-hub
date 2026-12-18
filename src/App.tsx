@@ -1,3 +1,4 @@
+import { useLoginFlow, loginOptions } from "./LoginFlow";
 import { useOrganizer } from "./useOrganizer";
 import { useSubscriptions } from "./useSubscriptions";
 import { Settings, Trends, GroupPanel } from "./Panels";
@@ -15,7 +16,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   AccountError,
   AccountList,
-  LoginProgress,
   RecoveryReport,
   RestartResult,
   ReauthorizationOutcome,
@@ -38,6 +38,8 @@ type UsageErrorCode =
   | "runtime_unavailable"
   | "network"
   | "incompatible"
+  | "rate_limited"
+  | "service"
   | "app_server"
   | "local_io"
   | "unknown";
@@ -51,6 +53,8 @@ type SavedUsageState = {
 type ExitPrompt = { title: string; message: string; canForce: boolean };
 type DialogState =
   | { type: "switch"; account: SavedAccount; restartCodex: boolean; exitPrompt?: ExitPrompt; offline?: boolean }
+  | { type: "detach"; account: SavedAccount; exitPrompt?: ExitPrompt }
+  | { type: "sync"; account: SavedAccount; revision?: number }
   | { type: "delete"; account: SavedAccount }
   | { type: "rename"; account: SavedAccount };
 
@@ -120,6 +124,8 @@ function desktopExitPrompt(
 function errorLabel(error: UsageError) {
   if (error.code === "incompatible") return "兼容性检查未通过";
   if (error.code === "authentication_required") return "登录失效";
+  if (error.code === "rate_limited") return "请求过于频繁";
+  if (error.code === "service") return "服务暂不可用";
   if (error.code === "timeout") return "查询超时";
   if (error.code === "runtime_unavailable") return "Codex 不可用";
   if (error.code === "network") return "网络异常";
@@ -202,9 +208,13 @@ function ConfirmDialog({
 }) {
   const isRename = dialog.type === "rename";
   const isDelete = dialog.type === "delete";
-  const exitPrompt = dialog.type === "switch" && dialog.exitPrompt;
+  const isDetach = dialog.type === "detach";
+  const isSync = dialog.type === "sync";
+  const exitPrompt = (dialog.type === "switch" || isDetach) && dialog.exitPrompt;
   const title = exitPrompt
     ? exitPrompt.title
+    : isDetach ? "退出当前账号并保留授权？"
+    : isSync ? "更新已保存授权？"
     : isRename
       ? "重命名账号"
       : isDelete
@@ -226,7 +236,7 @@ function ConfirmDialog({
         </div>
         <h2 id="dialog-title">{title}</h2>
         <span className="identity-hint">
-          {dialog.account.email ?? "本机账号"} · {dialog.account.id.slice(-6)}
+          {dialog.account.email ?? "本机账号"}
         </span>
         {isRename ? (
           <label className="dialog-field">
@@ -243,7 +253,10 @@ function ConfirmDialog({
           </label>
         ) : (
           <p>
-            {isDelete
+            {isDetach
+              ? exitPrompt ? exitPrompt.message : `${EXIT_INSTRUCTIONS}管理器会关闭 Codex，核对加密副本，清除本机当前登录并重启。此操作不会请求服务端注销。若在 Codex 里退出登录，已保存的同一授权仍可能失效。`
+              : isSync ? "将在线验证此账号，用 Codex 当前登录替换管理器中的旧授权。其他账号不受影响。"
+              : isDelete
               ? "将删除保险库中的账号、分组归属、额度缓存和历史记录，不会注销线上账号。最近 5 份加密切换备份可能仍包含此账号。"
               : exitPrompt
                 ? `尚未切换到 ${dialog.account.label}。${exitPrompt.message}`
@@ -270,7 +283,7 @@ function ConfirmDialog({
           <ExitActions
             key={exitPrompt.title}
             busy={busy}
-            forceLabel={exitPrompt.canForce ? "强制关闭并切换" : undefined}
+            forceLabel={exitPrompt.canForce ? (isDetach ? "强制关闭并退出" : "强制关闭并切换") : undefined}
             onCancel={onCancel}
             onConfirm={onConfirm}
           />
@@ -286,6 +299,8 @@ function ConfirmDialog({
             >
               {busy
                 ? "处理中…"
+                : isDetach ? "退出并重启"
+                : isSync ? "确认更新"
                 : isDelete
                   ? "确认删除"
                   : isRename
@@ -333,7 +348,10 @@ export default function App() {
   const requests = useRef(new Map<string, Promise<UsageSnapshot>>());
   const cacheHydrated = useRef(false);
   const fullRefreshInFlight = useRef(false);
-  const pendingOperationRefresh = useRef(false);
+  const pendingOperationRefresh = useRef<string[] | null | undefined>(undefined);
+  const revision = useRef<number | undefined>(undefined);
+  const [syncNeeded, setSyncNeeded] = useState(false);
+  const paused = useRef(new Set<string>());
   const vaultRefreshInFlight = useRef(false);
   const backgroundRefreshInFlight = useRef(false);
   const backgroundFailures = useRef(new Map<string, { failures: number; nextAllowedAt: number }>());
@@ -349,7 +367,7 @@ export default function App() {
   const [renameValue, setRenameValue] = useState("");
   const [vaultError, setVaultError] = useState<AccountError | null>(null);
   const [vaultNotice, setVaultNotice] = useState<string | null>(null);
-  const [loginProgress, setLoginProgress] = useState<LoginProgress | null>(null);
+  const { runLogin, loginDialog } = useLoginFlow();
   const [recoveryReport, setRecoveryReport] = useState<RecoveryReport | null>(null);
   const [recovering, setRecovering] = useState(false);
   const [restartNeeded, setRestartNeeded] = useState(false);
@@ -369,8 +387,12 @@ export default function App() {
     recovering ||
     restarting;
   const canQuerySubscriptions = !readOnly && !recoveryReport?.needsAttention;
+  const subscriptionAccounts = useMemo(
+    () => savedAccounts.filter((a) => !savedUsage[a.id]?.error?.reauthRequired),
+    [savedAccounts, savedUsage],
+  );
   const { rows: subscriptions, refresh: refreshSubscription, forget: forgetSubscription } = useSubscriptions(
-    savedAccounts,
+    subscriptionAccounts,
     now,
     canQuerySubscriptions,
     operationBusy || state === "loading" || refreshingVault,
@@ -410,34 +432,28 @@ export default function App() {
       );
   }, []);
 
-  const runLogin = useCallback(async <T,>(command: string, args: Record<string, unknown>): Promise<T> => {
-    const requestId = crypto.randomUUID();
-    setLoginProgress({ requestId, phase: "starting" });
-    let unlisten: (() => void) | undefined;
-    try {
-      unlisten = await listen<LoginProgress>("login-progress", ({ payload }) => {
-        if (payload.requestId === requestId) setLoginProgress(payload);
-      });
-      return await invoke<T>(command, { ...args, requestId });
-    } finally {
-      unlisten?.();
-      setLoginProgress(null);
-    }
-  }, []);
-
-  const cancelLogin = async () => {
-    if (!loginProgress) return;
-    try {
-      const cancelled = await invoke<boolean>("cancel_login", { requestId: loginProgress.requestId });
-      if (cancelled) setLoginProgress((current) => (current ? { ...current, phase: "cancelling" } : null));
-    } catch (reason) {
-      setVaultError(accountError(reason));
-    }
-  };
-
   const reconcileAccounts = useCallback(async () => {
     const listing = await invoke<AccountList>("list_saved_accounts");
     setAccess(listing.access);
+    revision.current = listing.revision;
+    setSyncNeeded(!!listing.syncNeeded);
+    if (listing.pausedIds) {
+      const blocked = new Set(listing.pausedIds);
+      for (const id of paused.current) if (!blocked.has(id)) backgroundFailures.current.delete(id);
+      paused.current = blocked;
+      setSavedUsage((previous) => {
+        const next = { ...previous };
+        for (const { id } of listing.accounts) {
+          if (blocked.has(id) && !previous[id]?.error?.reauthRequired) {
+            next[id] = { ...previous[id], state: "error", snapshot: previous[id]?.snapshot ?? null,
+              error: { code: "authentication_required", message: "登录失效，已暂停自动刷新。请手动验证或重新授权。", reauthRequired: true } };
+          } else if (!blocked.has(id) && previous[id]?.error?.reauthRequired) {
+            next[id] = { ...previous[id], state: "idle", error: null };
+          }
+        }
+        return next;
+      });
+    }
     currentAccountIdRef.current = listing.currentAccountId;
     setCurrentAccountId(listing.currentAccountId);
     setSavedAccounts(listing.accounts);
@@ -518,11 +534,14 @@ export default function App() {
               ...previous,
               [account.id]: { state: "ready", snapshot: usage, error: null },
             }));
+            paused.current.delete(account.id);
             record(usage);
             backgroundFailures.current.delete(account.id);
             outcomes[account.id] = null;
           } catch (reason) {
             const queryError = usageError(reason);
+            if (queryError.reauthRequired) paused.current.add(account.id);
+            if (paused.current.has(account.id)) queryError.reauthRequired = true;
             setSavedUsage((previous) => ({
               ...previous,
               [account.id]: {
@@ -569,11 +588,14 @@ export default function App() {
         }));
         if (listing.accounts.some((a) => a.id === expectedId)) record(usage);
         setSnapshot(snapshotForAccount(usage, listing.currentAccountId));
+        paused.current.delete(usage.accountId);
         backgroundFailures.current.delete(usage.accountId);
         setState("ready");
         return null;
       } catch (reason) {
         const queryError = usageError(reason);
+        if (queryError.reauthRequired) paused.current.add(expectedId);
+        if (paused.current.has(expectedId)) queryError.reauthRequired = true;
         setError(queryError.message);
         setState("error");
         if (expectedId)
@@ -585,7 +607,10 @@ export default function App() {
               error: queryError,
             },
           }));
-        await reconcileAccounts().catch(() => undefined);
+        const listing = await reconcileAccounts().catch(() => undefined);
+        if (queryError.reauthRequired && listing?.accounts.some((account) => account.id === expectedId)) {
+          setError(null);
+        }
         return queryError;
       }
     },
@@ -593,9 +618,12 @@ export default function App() {
   );
 
   const refresh = useCallback(
-    async (afterOperation = false, currentOnly = false): Promise<void> => {
+    async (afterOperation = false, targets?: string[]): Promise<void> => {
       if (fullRefreshInFlight.current || vaultRefreshInFlight.current) {
-        if (afterOperation) pendingOperationRefresh.current = true;
+        if (afterOperation) {
+          const pending = pendingOperationRefresh.current;
+          pendingOperationRefresh.current = !targets || pending === null ? null : [...new Set([...(pending ?? []), ...targets])];
+        }
         return;
       }
       if (!afterOperation && operationBusyRef.current) return;
@@ -621,7 +649,7 @@ export default function App() {
                 cachedSnapshot &&
                 (!current?.snapshot || cachedSnapshot.capturedAt > current.snapshot.capturedAt)
               ) {
-                next[account.id] = { state: "ready", snapshot: cachedSnapshot, error: null, cached: true };
+                next[account.id] = { state: current?.error ? "error" : "ready", snapshot: cachedSnapshot, error: current?.error ?? null, cached: true };
               }
             }
             return next;
@@ -648,12 +676,12 @@ export default function App() {
           setState("error");
           return;
         }
-        if (!listing.currentAccountId) setState("idle");
+        const selected = (id: string) => !paused.current.has(id) && (!targets || targets.includes(id));
+        const active = listing.currentAccountId;
+        if (!active || !selected(active)) setState("idle");
         await Promise.all([
-          listing.currentAccountId ? refreshCurrentUsage(listing.currentAccountId) : Promise.resolve(),
-          currentOnly
-            ? Promise.resolve()
-            : refreshSavedAccounts(accounts.filter((account) => !account.isActive && !account.identityPending)),
+          active && selected(active) ? refreshCurrentUsage(active) : Promise.resolve(),
+          refreshSavedAccounts(accounts.filter((a) => !a.isActive && !a.identityPending && selected(a.id))),
         ]);
       } catch (reason) {
         setError(errorText(reason));
@@ -661,10 +689,11 @@ export default function App() {
       } finally {
         fullRefreshInFlight.current = false;
         const interval = autoRefreshMinutesRef.current;
-        if (!currentOnly && interval > 0) nextBackgroundRefreshAt.current = Date.now() + interval * 60_000;
-        if (pendingOperationRefresh.current) {
-          pendingOperationRefresh.current = false;
-          queueMicrotask(() => void refresh(true));
+        if (!targets && interval > 0) nextBackgroundRefreshAt.current = Date.now() + interval * 60_000;
+        if (pendingOperationRefresh.current !== undefined) {
+          const pending = pendingOperationRefresh.current;
+          pendingOperationRefresh.current = undefined;
+          queueMicrotask(() => void refresh(true, pending ?? undefined));
         }
       }
     },
@@ -689,40 +718,45 @@ export default function App() {
         return queryError;
       } finally {
         fullRefreshInFlight.current = false;
-        if (pendingOperationRefresh.current) {
-          pendingOperationRefresh.current = false;
-          queueMicrotask(() => void refresh(true));
+        if (pendingOperationRefresh.current !== undefined) {
+          const pending = pendingOperationRefresh.current;
+          pendingOperationRefresh.current = undefined;
+          queueMicrotask(() => void refresh(true, pending ?? undefined));
         }
       }
     },
     [reconcileAccounts, refreshCurrentUsage, refreshSavedAccounts, refresh],
   );
 
-  const importCurrent = useCallback(async () => {
+  const importCurrent = useCallback(async (expectedRevision = revision.current) => {
     setImporting(true);
     setVaultError(null);
     setVaultNotice(null);
     try {
-      await invoke<SavedAccount>("import_current_account", { label: null });
+      const result = await invoke<SavedAccount>("import_current_account", {
+        label: null, expectedId: currentAccountIdRef.current, expectedRevision,
+      });
+      paused.current.delete(result.id);
       clearFilters();
       setVaultNotice("当前账号已安全保存。");
-      await refresh(true);
+      await refresh(true, [result.id]);
     } catch (reason) {
       setVaultError(accountError(reason));
+      await reconcileAccounts().catch(() => undefined);
     } finally {
       setImporting(false);
     }
-  }, [refresh, clearFilters]);
+  }, [refresh, clearFilters, reconcileAccounts]);
 
   const addAccount = useCallback(async () => {
     setAddingAccount(true);
     setVaultError(null);
     setVaultNotice(null);
     try {
-      await runLogin<SavedAccount>("add_account_with_login", { label: null });
+      const result = await runLogin<SavedAccount>("add_account_with_login", { label: null });
       clearFilters();
       setVaultNotice("新账号已添加并安全保存。");
-      await refresh(true);
+      await refresh(true, [result.id]);
     } catch (reason) {
       if (errorText(reason) === "登录已取消") setVaultNotice("登录已取消，临时认证已清理。");
       else setVaultError(accountError(reason));
@@ -760,7 +794,7 @@ export default function App() {
         clearFilters();
         setDialog(null);
         await reconcileAccounts();
-        if (!offline) void refresh(true, true);
+        if (!offline) void refresh(true, [account.id]);
       } catch (reason) {
         const failure = accountError(reason, "switch");
         const exitPrompt = desktopExitPrompt(failure.code, failure.message, force);
@@ -769,6 +803,7 @@ export default function App() {
         } else {
           setVaultError(failure);
           setDialog(null);
+          await reconcileAccounts().catch(() => undefined);
         }
       } finally {
         exitPending.current = false;
@@ -777,6 +812,37 @@ export default function App() {
     },
     [refresh, reconcileAccounts, clearFilters],
   );
+
+  const executeDetach = useCallback(async (request: Extract<DialogState, { type: "detach" }>, force: boolean) => {
+    if (exitPending.current || (force && !request.exitPrompt?.canForce)) return;
+    exitPending.current = true;
+    setSwitchingAccount(request.account.id);
+    setVaultError(null);
+    setVaultNotice(null);
+    try {
+      const result = await invoke<RestartResult>("detach_account", { accountId: request.account.id, force });
+      setRestartNeeded(!result.succeeded);
+      setRestartMessage(result.warning);
+      setDialog(null);
+      setSnapshot(null);
+      setState("idle");
+      setError(null);
+      setVaultNotice("已退出本机当前账号，加密授权仍保留在管理器中。");
+      await reconcileAccounts();
+    } catch (reason) {
+      const failure = accountError(reason, "switch");
+      const exitPrompt = desktopExitPrompt(failure.code, failure.message, force);
+      if (exitPrompt) setDialog({ ...request, exitPrompt });
+      else {
+        setVaultError(failure);
+        setDialog(null);
+        await reconcileAccounts().catch(() => undefined);
+      }
+    } finally {
+      exitPending.current = false;
+      setSwitchingAccount(null);
+    }
+  }, [reconcileAccounts]);
 
   const executeRename = useCallback(async (account: SavedAccount, label: string) => {
     setManagingAccount(account.id);
@@ -802,7 +868,8 @@ export default function App() {
       setVaultError(null);
       setVaultNotice(null);
       try {
-        const outcome = await runLogin<ReauthorizationOutcome>("reauthorize_account", { accountId: account.id });
+        const outcome = await runLogin<ReauthorizationOutcome>("reauthorize_account", { accountId: account.id }, account.email ?? account.label);
+        paused.current.delete(account.id);
         backgroundFailures.current.delete(account.id);
         setVaultNotice(
           outcome.currentAuthUpdated
@@ -813,7 +880,7 @@ export default function App() {
           setRestartNeeded(true);
           setRestartMessage(null);
         }
-        await refresh(true);
+        await refresh(true, [outcome.account.id]);
       } catch (reason) {
         if (errorText(reason) === "登录已取消") setVaultNotice("登录已取消，原账号保持不变。");
         else setVaultError(accountError(reason));
@@ -901,10 +968,17 @@ export default function App() {
     const current = dialog;
     if (current.type === "rename" && !renameValue.trim()) return;
     if (current.type === "switch") return executeSwitch(current, force);
+    if (current.type === "detach") return executeDetach(current, force);
+    if (current.type === "sync") {
+      setDialog(null);
+      if (current.account.id !== currentAccountIdRef.current) return setVaultError({ message: "登录已变化，请刷新后重试" });
+      if (current.revision !== revision.current) return setVaultError({ message: "登录已变化，请核对后重新确认" });
+      return importCurrent(current.revision);
+    }
     if (current.type === "delete") await executeDelete(current.account);
     if (current.type === "rename") await executeRename(current.account, renameValue.trim());
     setDialog(null);
-  }, [dialog, executeDelete, executeRename, executeSwitch, renameValue]);
+  }, [dialog, executeDelete, executeRename, executeSwitch, executeDetach, importCurrent, renameValue]);
 
   useEffect(() => {
     void refresh();
@@ -947,7 +1021,7 @@ export default function App() {
     try {
       const listing = await reconcileAccounts();
       if (listing.access.reason || operationBusyRef.current) return;
-      const due = (id: string) => (backgroundFailures.current.get(id)?.nextAllowedAt ?? 0) <= Date.now();
+      const due = (id: string) => !paused.current.has(id) && (backgroundFailures.current.get(id)?.nextAllowedAt ?? 0) <= Date.now();
       const active = listing.currentAccountId;
       const saved = listing.accounts.filter((a) => !a.isActive && !a.identityPending && due(a.id));
       const [currentError, outcomes] = await Promise.all([
@@ -968,9 +1042,10 @@ export default function App() {
     } finally {
       backgroundRefreshInFlight.current = false;
       fullRefreshInFlight.current = false;
-      if (pendingOperationRefresh.current) {
-        pendingOperationRefresh.current = false;
-        queueMicrotask(() => void refresh(true));
+      if (pendingOperationRefresh.current !== undefined) {
+        const pending = pendingOperationRefresh.current;
+        pendingOperationRefresh.current = undefined;
+        queueMicrotask(() => void refresh(true, pending ?? undefined));
       }
     }
   }, [reconcileAccounts, refreshCurrentUsage, refreshSavedAccounts, refresh]);
@@ -994,10 +1069,18 @@ export default function App() {
           !disposed &&
           !busy() &&
           (listing.currentAccountId !== currentAccountIdRef.current ||
+            listing.revision !== revision.current ||
             listing.access.mode !== access?.mode ||
             listing.access.reason !== access?.reason)
-        )
-          await refresh();
+        ) {
+          const old = currentAccountIdRef.current;
+          if (loginOptions().detectChanges) {
+            setVaultNotice(!listing.currentAccountId ? "Codex 当前未登录。已保存的账号仍保留在管理器中。"
+              : listing.syncNeeded ? "检测到 Codex 登录变化。请核对账号后更新已保存授权。" : "检测到 Codex 登录变化，正在同步账号状态。");
+          }
+          const targets = [old, listing.currentAccountId].filter((id): id is string => !!id);
+          await refresh(false, targets);
+        }
       } catch (reason) {
         if (!disposed && !busy()) setError(errorText(reason));
       } finally {
@@ -1162,7 +1245,7 @@ export default function App() {
             </button>
             <button
               className="button"
-              title="刷新全部账号的额度。点击账号卡片的日历可单独刷新订阅。"
+              title="刷新可用账号的额度。登录失效的账号请在更多操作中手动验证。"
               onClick={() => void refresh()}
               disabled={refreshing || operationBusy}
             >
@@ -1205,29 +1288,15 @@ export default function App() {
             <p>当前认证文件损坏，可从已保存的账号手动恢复。</p>
           </section>
         )}
-        {loginProgress && (
-          <section className="notice-bar login-status" role="status">
-            <span>↗</span>
-            <p>
-              {
-                {
-                  starting: "正在准备登录…",
-                  queued: "正在等待当前操作结束…",
-                  waiting: "请在官方页面完成登录。",
-                  verifying: "正在验证登录账号…",
-                  saving: "正在安全保存账号，请稍候…",
-                  cancelling: "正在取消登录并清理临时认证…",
-                }[loginProgress.phase]
-              }
-            </p>
-            <button
-              onClick={() => void cancelLogin()}
-              disabled={["starting", "saving", "cancelling"].includes(loginProgress.phase)}
-            >
-              取消登录
+        {syncNeeded && activeAccount && !readOnly && (
+          <section className="notice-bar" role="status">
+            <p>Codex 当前登录与已保存的授权不同。请核对账号，确认后再更新。</p>
+            <button disabled={operationBusy || refreshing} onClick={() => setDialog({ type: "sync", account: activeAccount, revision: revision.current })}>
+              更新已保存授权
             </button>
           </section>
         )}
+        {loginDialog}
 
         {recoveryReport && recoveryReport.messages.length > 0 && (
           <section
@@ -1266,12 +1335,8 @@ export default function App() {
 
         {(vaultNotice || vaultError || error) && (
           <section className={`notice-bar ${vaultError || error ? "error" : ""}`}>
-            <span>{vaultError || error ? "!" : addingAccount ? "↗" : "✓"}</span>
-            <p>
-              {vaultError?.message ??
-                error ??
-                (addingAccount ? "请在刚打开的官方页面完成登录，当前 Codex 账号不会被切换。" : vaultNotice)}
-            </p>
+            <span>{vaultError || error ? "!" : "✓"}</span>
+            <p>{vaultError?.message ?? error ?? vaultNotice}</p>
             {vaultError ? (
               <button onClick={() => setVaultError(null)}>关闭提示</button>
             ) : (
@@ -1426,7 +1491,7 @@ export default function App() {
                               loading={!!subscription?.loading}
                               error={subscription?.error}
                               onRefresh={() => refreshSubscription(account.id)}
-                              disabled={operationBusy || !canQuerySubscriptions}
+                              disabled={operationBusy || !canQuerySubscriptions || !!usage.error?.reauthRequired}
                               automatic={usage.snapshot?.account?.subscription}
                               manual={org.dates[account.id]}
                               now={now}
@@ -1482,7 +1547,7 @@ export default function App() {
                                 }}
                               >
                                 <Icon name="refresh" />
-                                <span>刷新额度</span>
+                                <span>{usage.error?.reauthRequired ? "手动验证授权" : "刷新额度"}</span>
                               </button>
                               {!account.isActive && !usage.error?.reauthRequired && (
                                 <button
@@ -1521,6 +1586,18 @@ export default function App() {
                                 <Icon name="arrow" />
                                 <span>重新授权</span>
                               </button>
+                              {account.isActive && (
+                                <button
+                                  disabled={syncNeeded || !!usage.error?.reauthRequired || !!recoveryReport?.needsAttention}
+                                  onClick={() => {
+                                    setOpenMenu(null);
+                                    setDialog({ type: "detach", account });
+                                  }}
+                                >
+                                  <Icon name="swap" />
+                                  <span>退出并保留授权</span>
+                                </button>
+                              )}
                               {!account.isActive && (
                                 <button
                                   className="danger"

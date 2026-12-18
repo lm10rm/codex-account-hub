@@ -14,11 +14,19 @@ const originalNow = Date.now;
 let offset = 0;
 Date.now = () => originalNow() + offset;
 export const state = { notifications: [], currentBackground:false, savedBackground:false, level:70, allowed:true, active: scenario === 'recovery' ? null : a, failure: scenario === 'auth-error' ? 'authentication_required' : scenario === 'stale' ? 'network' : scenario === 'recovery' ? 'local_io' : null, listeners: new Map(), mismatch: false, currentQueries: 0, savedQueries: 0, listCalls: 0, pendingLogin: null, renewed: false, switchCalls: 0, restartCalls: 0, recoveryCalls: 0 };
+state.pausedIds = scenario === 'paused' ? [b] : undefined;
+state.revision = 1;
+state.savedIds = [];
 state.subscriptionQueries = [];
+state.loginCalls = [];
+state.browserCalls = [];
+state.copies = [];
+state.diagnosticReads = 0;
 export function progress(requestId, phase) {
   for (const callback of state.listeners.get('login-progress') || []) callback({ payload: { requestId, phase } });
 }
 export async function login(args) {
+  state.loginCalls.push(args);
   state.loginRequest = args.requestId;
   progress(args.requestId, scenario === 'saving-login' ? 'saving' : 'waiting');
   await new Promise((resolve, reject) => { state.resolveLogin = resolve; state.rejectLogin = reject; });
@@ -35,7 +43,7 @@ export function snapshot(id, old = false) {
     primary: { usedPercent: id === a ? state.renewed ? 10 : 30 : 60, remainingPercent: id === a ? state.renewed ? 90 : 70 : 40, windowDurationMins: 300, resetsAt: Math.floor(Date.now() / 1000) + 3600 },
     secondary: null, rateLimitReachedType: null, resetCreditsAvailable: 2, capturedAt: Math.floor(Date.now() / 1000) - (old ? 1900 : 0) };
 }
-window.__hubTest = { a, b, state, advance: ms => offset += ms, emit: event => { for (const callback of state.listeners.get(event) || []) callback({}); } };
+window.__hubTest = { a, b, state, progress, advance: ms => offset += ms, emit: event => { for (const callback of state.listeners.get(event) || []) callback({}); } };
 `;
 const core = `
 import { state, accounts, snapshot, login } from 'virtual:hub-fixtures';
@@ -57,11 +65,42 @@ export async function invoke(command, args = {}) {
       if (args.requestId !== state.loginRequest || scenario === 'saving-login') return false;
       setTimeout(() => state.rejectLogin('登录已取消'), 30);
       return true;
-    case 'add_account_with_login': await login(args); return accounts[0];
+    case 'add_account_with_login':
+      await login(args);
+      if (scenario === 'saving-login') {
+        const added = { ...accounts[1], label:'测试账号 C', email:'c***@example.com', id:'cccccccccccccccccccccccc' };
+        accounts.push(added);
+        return added;
+      }
+      return accounts[0];
+    case 'import_current_account':
+      if (args.expectedId !== state.active || args.expectedRevision !== state.revision) throw '登录已变化';
+      state.syncNeeded = false;
+      state.updated = args.expectedId;
+      return accounts.find(a => a.id === state.active);
+    case 'detach_account':
+      if (args.accountId !== state.active) throw '登录已变化';
+      state.detachCalls = (state.detachCalls || 0)+1;
+      if (state.detachCalls === 1) throw {code:'desktop_busy',message:'Codex 仍有活动任务。'};
+      state.active = null;
+      state.revision++;
+      return {succeeded:true,warning:null};
+    case 'open_login_browser':
+      state.browserCalls.push(args);
+      if (args.browser === 'chrome') throw '没有找到 Chrome，请使用其他浏览器';
+      return;
+    case 'copy_login_url': state.copies.push(args); return;
+    case 'get_diagnostics':
+      state.diagnosticReads++;
+      return { version: '1.3.0', cli: 'fixture-cli', events: [
+        { at: Math.floor(Date.now() / 1000), account: '账号 …f0ab12', action: '额度查询', detail: 'account/read · TOKEN_REVOKED' },
+      ] };
+    case 'export_diagnostics': return 'downloads/test-diagnostics.json';
+    case 'cleanup_login_browsers': return 2;
     case 'list_saved_accounts':
       state.listCalls++;
       if (state.pendingLogin) await state.pendingLogin;
-      return { accounts: accounts.map(a => ({ ...a, identityPending: scenario === "pending" && a.id !== state.active, isActive: a.id === state.active })), currentAccountId: state.active, access: { mode: scenario === 'readonly' ? 'keyring' : 'file', reason: scenario === 'readonly' ? '只读模式' : null } };
+      return { pausedIds: state.pausedIds, revision:state.revision, syncNeeded:state.syncNeeded, accounts: accounts.map(a => ({ ...a, identityPending: scenario === "pending" && a.id !== state.active, isActive: a.id === state.active })), currentAccountId: state.active, access: { mode: scenario === 'readonly' ? 'keyring' : 'file', reason: scenario === 'readonly' ? '只读模式' : null } };
     case 'discover_runtime': return { codexPath: 'fixture', codexHome: 'fixture', codexVersion: 'fixture', source: '桌面安装包', canLogin: true };
     case 'load_usage_cache': return new URLSearchParams(location.search).get('scenario') === 'stale' ? { [accounts[0].id]: snapshot(accounts[0].id, true) } : {};
     case 'load_subscription_cache': {
@@ -101,6 +140,8 @@ export async function invoke(command, args = {}) {
       return snapshot(state.active);
     case 'query_saved_usage':
       state.savedQueries++; state.savedBackground=args.background;
+      state.savedIds.push(args.accountId);
+      if (scenario === 'paused') state.pausedIds = [];
       await new Promise(resolve => setTimeout(resolve, 50));
       return snapshot(state.mismatch ? accounts[0].id : args.accountId);
     case 'reauthorize_account':
@@ -217,12 +258,13 @@ try {
   });
   const row = (label) =>
     page.locator(".account-row").filter({ has: page.getByRole("heading", { name: label, exact: true }) });
-  const settled = async () => {
+  const settled = async (rows = 2) => {
     await page.waitForFunction(
-      () =>
-        document.querySelectorAll(".account-row").length === 2 &&
+      (count) =>
+        document.querySelectorAll(".account-row").length === count &&
         !document.querySelector(".sync-state.loading") &&
         !document.querySelector(".spin"),
+      rows,
     );
   };
   const check = (condition, message) => {
@@ -407,6 +449,47 @@ try {
       "重新授权完成后自动刷新并恢复额度",
     );
 
+    check(await page.evaluate(() => window.__hubTest.state.savedQueries === 1), "重新授权只刷新该账号");
+
+    await page.goto(`${base}/?scenario=paused`);
+    await settled();
+    check((await row("测试账号 B").locator(".account-error").innerText()).includes("已暂停"), "重启后保留授权失效提示");
+    await page.getByRole("button", { name: "刷新全部", exact: true }).click();
+    await settled();
+    check(await page.evaluate(() => {
+      const {state,b} = window.__hubTest;
+      return state.savedQueries === 0 && !state.subscriptionQueries.includes(b);
+    }), "已失效授权跳过批量额度和订阅刷新");
+    await row("测试账号 B").getByRole("button", { name: "测试账号 B 更多操作" }).click();
+    await row("测试账号 B").getByRole("button", { name: "手动验证授权" }).click();
+    await settled();
+    check(await row("测试账号 B").getByRole("button", {name: "切换并重启"}).isVisible(), "单条验证成功后解除暂停");
+
+    await page.goto(`${base}/?scenario=sync`);
+    await settled();
+    await page.evaluate(() => {
+      window.__hubTest.state.revision++;
+      window.__hubTest.state.syncNeeded = true;
+      window.__hubTest.emit("tauri://focus");
+    });
+    await page.getByRole("button", {name: "更新已保存授权"}).click();
+    check(await page.evaluate(() => !window.__hubTest.state.updated), "同一账号在外部重新登录后先确认再更新");
+    await page.getByRole("button", { name: "确认更新" }).click();
+    await page.waitForFunction(() => window.__hubTest.state.updated === window.__hubTest.a);
+    await settled();
+    check(await page.evaluate(() => window.__hubTest.state.savedQueries === 1), "同账号变更和导入不查询其他账号");
+
+    await row("测试账号 A").getByRole("button", { name: "测试账号 A 更多操作" }).click();
+    await row("测试账号 A").getByRole("button", { name: "退出并保留授权" }).click();
+    check(await page.evaluate(() => !window.__hubTest.state.detachCalls), "保留授权退出需确认");
+    await page.getByRole("button", { name: "退出并重启", exact:true }).click();
+    await page.getByRole("button", { name: "重试正常退出" }).waitFor();
+    check(await page.evaluate(() => window.__hubTest.state.active === window.__hubTest.a) &&
+      !(await page.getByRole("button", {name:/强制关闭/}).count()), "进行中的任务阻止退出，无法强制关闭");
+    await page.getByRole("button", { name: "重试正常退出" }).click();
+    await page.waitForFunction(() => window.__hubTest.state.active === null && !document.querySelector(".account-row.active"));
+    check(await page.locator(".account-row").count() === 2, "退出当前登录后保留账号池");
+
     await page.goto(`${base}/?scenario=concurrent-reauth`);
     await page.waitForFunction(() => typeof window.__hubTest.state.releaseQuery === "function");
     await row("测试账号 A").getByRole("button", { name: "测试账号 A 更多操作" }).click();
@@ -457,6 +540,101 @@ try {
       (await row("测试账号 B").locator(".quota-heading strong").first().innerText()) === "40%",
       "错误归属响应不覆盖已有额度",
     );
+    await page.goto(`${base}/?scenario=manual-login`);
+    await settled();
+    const add = page.getByRole("button", { name: "添加账号", exact: true });
+    const login = page.locator('dialog.login-status[aria-labelledby="login-title"]');
+    const openLogin = login.getByRole("button", { name: "在浏览器中登录" });
+    const copyLogin = login.getByRole("button", { name: "复制登录链接" });
+    const environment = page.getByLabel("登录环境", { exact: true });
+    const loginBrowser = page.getByLabel("登录浏览器", { exact: true });
+    await add.click();
+    await page.waitForFunction(() => window.__hubTest.state.loginRequest);
+    const firstId = await page.evaluate(() => window.__hubTest.state.loginRequest);
+    check(
+      await login.evaluate((el) => el.matches(":modal")) && await openLogin.isDisabled() && await copyLogin.isDisabled(),
+      "独立登录弹窗在链接就绪前禁止打开或复制",
+    );
+    await page.evaluate(() => window.__hubTest.progress(window.__hubTest.state.loginRequest, "ready"));
+    await login.getByRole("timer").waitFor();
+    check(
+      (await environment.inputValue()) === "temp" && (await loginBrowser.inputValue()) === "auto" &&
+        await page.evaluate(() => {
+          const { loginCalls, browserCalls, copies } = window.__hubTest.state;
+          return loginCalls.length === 1 && loginCalls[0].autoClose && !browserCalls.length && !copies.length;
+        }),
+      "链接就绪不自动打开或复制，默认独立临时配置且结束后自动关闭",
+    );
+    await copyLogin.click();
+    await login.getByText(/登录链接已复制/).waitFor();
+    assert.deepEqual(await page.evaluate(() => window.__hubTest.state.copies), [{ requestId: firstId }]);
+    await loginBrowser.selectOption("chrome");
+    await openLogin.click();
+    await login.getByText(/没有找到 Chrome/).waitFor();
+    check(await copyLogin.isEnabled(), "浏览器不可用时保留登录并允许复制，无自动降级");
+    await loginBrowser.selectOption("edge");
+    await openLogin.click();
+    await environment.selectOption("default");
+    await openLogin.click();
+    assert.deepEqual(
+      await page.evaluate(() => window.__hubTest.state.browserCalls),
+      ["chrome", "edge", "default"].map((browser) => ({ requestId: firstId, browser })),
+      "打开登录仅发送请求标识和用户选择的浏览器",
+    );
+    await page.evaluate(() => window.__hubTest.state.rejectLogin("登录链接已过期，请重新生成链接"));
+    await login.getByRole("alert").filter({ hasText: "登录链接已过期" }).waitFor();
+    await login.getByRole("button", { name: "重新生成链接" }).click();
+    await page.waitForFunction(() => window.__hubTest.state.loginCalls.length === 2);
+    await page.evaluate((oldId) => window.__hubTest.progress(oldId, "ready"), firstId);
+    check(
+      await page.evaluate((oldId) => window.__hubTest.state.loginRequest !== oldId, firstId) && await openLogin.isDisabled(),
+      "失败保留弹窗，重试生成新请求并忽略旧链接事件",
+    );
+    await page.keyboard.press("Escape");
+    await login.waitFor({ state: "detached" });
+    await settings();
+    const settingsPanel = page.getByRole("dialog", { name: "设置" });
+    await settingsPanel.getByText("账号与登录", { exact: true }).click();
+    check((await environment.inputValue()) === "temp", "单次登录选择不覆盖默认设置");
+    await loginBrowser.selectOption("edge");
+    const autoClose = settingsPanel.getByRole("checkbox", { name: /自动关闭临时窗口/ });
+    const detectChanges = settingsPanel.getByRole("checkbox", { name: /检测 Codex 登录变化/ });
+    check(await autoClose.isChecked() && await detectChanges.isChecked(), "默认检测登录变化并自动关闭临时窗口");
+    await autoClose.uncheck();
+    await detectChanges.uncheck();
+    check(await page.evaluate(() => !window.__hubTest.state.diagnosticReads), "打开设置不自动查询诊断");
+    await settingsPanel.getByText("诊断与维护", { exact: true }).click();
+    const records = settingsPanel.getByRole("list", { name: "最近诊断记录" });
+    await records.getByText(/TOKEN_REVOKED/).waitFor();
+    check(
+      (await records.innerText()).includes("账号 …f0ab12") && !(await records.innerText()).includes("@") &&
+        await page.evaluate(() => window.__hubTest.state.diagnosticReads === 1),
+      "展开诊断才读取脱敏记录，保留授权错误分类",
+    );
+    await settingsPanel.getByRole("button", { name: "导出诊断" }).click();
+    await settingsPanel.getByText(/test-diagnostics.json/).waitFor();
+    await settingsPanel.getByRole("button", { name: "清理临时浏览器" }).click();
+    await settingsPanel.getByText(/已清理 2 个/).waitFor();
+    await closePanel();
+    await page.reload();
+    await settled();
+    await add.click();
+    await page.waitForFunction(() => window.__hubTest.state.loginRequest);
+    check(
+      (await loginBrowser.inputValue()) === "edge" &&
+        await page.evaluate(() => window.__hubTest.state.loginCalls[0].autoClose === false),
+      "登录偏好跨重启保留，允许用户手动关闭临时窗口",
+    );
+    await login.getByRole("button", { name: "取消登录" }).click();
+    await login.waitFor({ state: "detached" });
+    await settings();
+    await settingsPanel.getByText("账号与登录", { exact: true }).click();
+    check(!(await detectChanges.isChecked()), "关闭登录检测后设置保留");
+    await detectChanges.check();
+    await autoClose.check();
+    await loginBrowser.selectOption("auto");
+    await closePanel();
+
     for (const scenario of ["cancel-login", "cancel-reauth"]) {
       await page.goto(`${base}/?scenario=${scenario}`);
       await settled();
@@ -497,7 +675,12 @@ try {
     check(await page.locator(".login-status").isVisible(), "进行中的登录提示不会被完成提示计时器清除");
     await page.evaluate(() => window.__hubTest.state.resolveLogin());
     await page.waitForFunction(() => !document.querySelector(".login-status"));
-    await settled();
+    await settled(3);
+
+    check(await page.evaluate(() => {
+      const {state,b}=window.__hubTest;
+      return state.currentQueries === 1 && state.savedIds.length === 2 && state.savedIds[0] === b && state.savedIds[1].startsWith("ccc");
+    }), "新增账号后只查询该账号，旧账号不参与刷新");
 
     await page.goto(`${base}/?scenario=startup-recovery`);
     await settled();

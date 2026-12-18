@@ -67,6 +67,12 @@ pub fn parse_with_subscription(
     plan: Option<&str>,
 ) -> Result<(Identity, Option<Subscription>), String> {
     let doc: Value = serde_json::from_slice(bytes).map_err(|_| "当前 auth.json 不是有效 JSON")?;
+    if doc
+        .get("other_sessions")
+        .is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty))
+    {
+        return Err("检测到官方多会话认证文件，已停止操作。请先在 Codex 中确认账号，管理器不会覆盖额外会话。".into());
+    }
     if !matches!(doc.get("auth_mode"), None | Some(Value::Null))
         && doc.get("auth_mode").and_then(Value::as_str) != Some("chatgpt")
         || [
@@ -178,6 +184,17 @@ pub fn fixture(user: &str, workspace: &str, login: &str) -> Vec<u8> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn refuses_to_import_or_replace_multi_session_documents() {
+        let mut doc: Value = serde_json::from_slice(&fixture("user", "team", "login")).unwrap();
+        doc["other_sessions"] = json!([]);
+        assert!(parse(&serde_json::to_vec(&doc).unwrap()).is_ok());
+        for extra in [json!([{"tokens":{}}]), json!({})] {
+            doc["other_sessions"] = extra;
+            assert!(parse(&serde_json::to_vec(&doc).unwrap()).is_err());
+        }
+    }
 
     #[test]
     fn only_parses_subscription_instants_with_explicit_offsets() {

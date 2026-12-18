@@ -80,6 +80,9 @@ export interface SwitchOutcome {
 }
 
 export interface AccountList {
+  pausedIds?: string[];
+  syncNeeded?: boolean;
+  revision?: number;
   accounts: SavedAccount[];
   currentAccountId: string | null;
   access: { mode: string; reason: string | null };
@@ -111,5 +114,5 @@ export interface RestartResult {
 
 export interface LoginProgress {
   requestId: string;
-  phase: "starting" | "queued" | "waiting" | "verifying" | "saving" | "cancelling";
+  phase: "starting" | "queued" | "waiting" | "ready" | "verifying" | "saving" | "cancelling";
 }

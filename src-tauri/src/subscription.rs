@@ -254,6 +254,12 @@ pub(crate) async fn query_subscription(
     let (id, outbound, imported_at) = {
         let _guard = operation.gate.read().await;
         let (auth, imported_at) = account_auth(&dir, &home, &account_id)?;
+        if app
+            .state::<crate::diagnostics::History>()
+            .denied(&account_id, &auth)
+        {
+            return Err("授权已失效，已暂停订阅查询。请先手动验证或重新授权。".into());
+        }
         let (id, outbound) = request(&auth, &account_id)?;
         (id, outbound, imported_at)
     };

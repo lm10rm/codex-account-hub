@@ -1,0 +1,123 @@
+.hub-panel.login-status header {
+  justify-content: flex-start;
+  overflow-wrap: anywhere;
+}
+.login-status .dialog-icon {
+  flex: none;
+}
+.login-status header p {
+  margin-top: 2px;
+}
+.login-environment {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 9px 16px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-soft);
+}
+.login-environment label {
+  display: grid;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.login-environment select {
+  min-width: 0;
+  font-weight: 400;
+}
+.login-environment select:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+.login-environment small {
+  grid-column: 1 / -1;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+}
+.login-progress,
+.login-countdown,
+.login-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.login-progress {
+  margin-top: 18px;
+  min-height: 23px;
+  justify-content: space-between;
+  color: var(--accent);
+  font-size: 13px;
+  line-height: 1.6;
+  font-weight: 600;
+}
+.login-countdown {
+  gap: 4px;
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+.login-actions {
+  margin-top: 18px;
+  flex-wrap: wrap;
+}
+.login-actions .login-cancel {
+  margin-right: auto;
+}
+.dialog-panel .login-error {
+  margin-top: 12px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  color: var(--danger);
+  background: var(--danger-soft);
+  overflow-wrap: anywhere;
+}
+.login-settings {
+  border-top: 1px solid var(--border);
+  font-size: 13px;
+}
+.login-settings summary {
+  padding: 14px 0;
+  font-weight: 600;
+  cursor: pointer;
+}
+.login-settings summary::marker {
+  color: var(--accent);
+}
+.login-settings .login-environment {
+  margin-bottom: 12px;
+}
+.login-settings p {
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.login-events {
+  max-height: 220px;
+  padding: 0 12px;
+  overflow-y: auto;
+  color: var(--text-secondary);
+  background: var(--surface-soft);
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  font-size: 12px;
+  user-select: text;
+}
+.login-events li {
+  display: grid;
+  grid-template-columns: minmax(140px, auto) 1fr;
+  gap: 4px 10px;
+  padding: 10px 0;
+  overflow-wrap: anywhere;
+}
+.login-events li + li {
+  border-top: 1px solid var(--border);
+}
+.login-events span {
+  color: var(--text);
+  font-weight: 600;
+}
+.login-events small {
+  grid-column: 2;
+  font-size: 12px;
+}

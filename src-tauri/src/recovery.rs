@@ -637,13 +637,10 @@ mod tests {
                 .spawn()
                 .unwrap();
             record_child(&home, child.id().unwrap()).unwrap();
-            state.cancel("fixture").unwrap();
-            assert!(
-                session
-                    .wait_child(&mut child, std::time::Duration::from_secs(600))
-                    .await
-                    .is_err()
-            );
+            assert!(state.cancel("fixture").unwrap());
+            assert_eq!(session.check().unwrap_err(), crate::login::CANCELLED);
+            child.kill().await.unwrap();
+            assert!(child.try_wait().unwrap().is_some());
             cleanup_login(&home).await.unwrap();
             assert!(!home.join("auth.json").exists());
             assert!(!home.join("hub-child.json").exists());

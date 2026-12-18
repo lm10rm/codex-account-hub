@@ -36,6 +36,43 @@ pub fn check_links(file: &File) -> Result<(), String> {
     Ok(())
 }
 
+// Delete only the file handle we verified. Denying concurrent write/delete also
+// prevents a same-path replacement between the final read and disposition.
+pub fn remove_verified(path: &Path, expected: &[u8]) -> Result<(), String> {
+    use std::io::Read;
+    use windows_sys::Win32::Foundation::GENERIC_READ;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FileDispositionInfo,
+        SetFileInformationByHandle,
+    };
+    let mut file = OpenOptions::new()
+        .access_mode(GENERIC_READ | DELETE)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|_| "认证文件正被占用或已更改，请稍后重试")?;
+    check_links(&file)?;
+    let mut current = Vec::new();
+    file.read_to_end(&mut current)
+        .map_err(|_| "无法核验当前认证文件")?;
+    if current != expected {
+        return Err("当前登录已变化，未退出".into());
+    }
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            std::ptr::from_ref(&disposition).cast(),
+            std::mem::size_of_val(&disposition) as u32,
+        )
+    } == 0
+    {
+        return Err("无法清除本机登录，已保留加密授权".into());
+    }
+    Ok(())
+}
+
 // Set the DACL at creation, before writing any plaintext. Avoid inheriting a broader ACL.
 pub fn create_temp(target: &Path, temp: &Path) -> Result<File, String> {
     let mut descriptor = Descriptor(null_mut());

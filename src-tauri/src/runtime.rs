@@ -1,5 +1,6 @@
 use semver::Version;
 use serde::Serialize;
+use serde_json::Value;
 use std::{
     env, fs,
     io::{Read, Seek},
@@ -125,7 +126,14 @@ pub fn discover_runtime() -> Result<RuntimeInfo, String> {
     } else {
         "未找到 codex.exe，请确认已安装 Codex 桌面端或原生 CLI"
     })?;
-    let can_login = output(&path, &["login", "--help"]).is_some_and(|s| s.contains("login"));
+    // Generating the protocol schema writes hundreds of small temporary files.
+    // Keep a positive result across routine rediscovery of the same binary.
+    let can_login = cache.as_ref().is_some_and(|entry| {
+        entry.runtime.can_login
+            && Path::new(&entry.runtime.codex_path) == path
+            && entry.modified == modified
+            && entry.runtime.codex_version == format!("codex-cli {version}")
+    }) || probe_login(&path).unwrap_or(false);
     let runtime = RuntimeInfo {
         codex_path: path.to_str().ok_or("Codex 路径无效")?.to_owned(),
         codex_home: home,
@@ -150,6 +158,51 @@ fn probe(path: &Path) -> Option<Version> {
     let version = version_from(&output(path, &["--version"])?)?;
     let help = output(path, &["app-server", "--help"])?;
     (help.contains("--stdio") && help.contains("app-server")).then_some(version)
+}
+
+// Check the installed App Server offline. Starting an actual login to test
+// support would allocate an OAuth listener and interfere with a user's login.
+fn probe_login(path: &Path) -> Option<bool> {
+    let dir = tempfile::tempdir().ok()?;
+    output(
+        path,
+        &[
+            "app-server",
+            "generate-json-schema",
+            "--out",
+            dir.path().to_str()?,
+        ],
+    )?;
+    let read = |file: &str| -> Option<Value> {
+        let source = fs::File::open(dir.path().join(file)).ok()?;
+        serde_json::from_reader(std::io::BufReader::new(source.take(4 * 1024 * 1024))).ok()
+    };
+    Some(login_protocol_supported(
+        &read("ClientRequest.json")?,
+        &read("ServerNotification.json")?,
+        &read("v2/LoginAccountResponse.json")?,
+    ))
+}
+
+fn login_protocol_supported(request: &Value, notification: &Value, response: &Value) -> bool {
+    fn variant<'a>(schema: &'a Value, key: &str, name: &str) -> Option<&'a Value> {
+        schema["oneOf"].as_array()?.iter().find(|v| {
+            let field = &v["properties"][key];
+            field["const"] == name || field["enum"][0] == name
+        })
+    }
+    let params = &request["definitions"]["LoginAccountParams"];
+    let completed = &notification["definitions"]["AccountLoginCompletedNotification"]["properties"];
+    variant(request, "method", "account/login/start").is_some()
+        && variant(request, "method", "account/login/cancel").is_some()
+        && request["definitions"]["CancelLoginAccountParams"]["properties"]["loginId"].is_object()
+        && variant(notification, "method", "account/login/completed").is_some()
+        && completed["loginId"].is_object()
+        && completed["success"].is_object()
+        && variant(params, "type", "chatgpt").is_some()
+        && variant(response, "type", "chatgpt").is_some_and(|v| {
+            v["properties"]["authUrl"].is_object() && v["properties"]["loginId"].is_object()
+        })
 }
 
 fn output(path: &Path, args: &[&str]) -> Option<String> {
@@ -251,6 +304,44 @@ fn package_roots() -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn login_requires_complete_browser_flow_not_just_api_or_device_code() {
+        let request = json!({
+            "oneOf":[
+                {"properties":{"method":{"enum":["account/login/start"]}}},
+                {"properties":{"method":{"const":"account/login/cancel"}}}
+            ],
+            "definitions":{
+                "LoginAccountParams":{"oneOf":[{"properties":{"type":{"enum":["chatgpt"]}}}]},
+                "CancelLoginAccountParams":{"properties":{"loginId":{}}}
+            }
+        });
+        let notification = json!({
+            "oneOf":[{"properties":{"method":{"enum":["account/login/completed"]}}}],
+            "definitions":{"AccountLoginCompletedNotification":{"properties":{"success":{},"loginId":{}}}}
+        });
+        let response = json!({
+            "oneOf":[{"properties":{"type":{"enum":["chatgpt"]},"authUrl":{},"loginId":{}}}]
+        });
+        assert!(login_protocol_supported(&request, &notification, &response));
+        let mut missing = request.clone();
+        missing["oneOf"][1] = Value::Null;
+        assert!(!login_protocol_supported(
+            &missing,
+            &notification,
+            &response
+        ));
+        assert!(!login_protocol_supported(&request, &Value::Null, &response));
+        let mut missing = response.clone();
+        missing["oneOf"][0]["properties"]["authUrl"] = Value::Null;
+        assert!(!login_protocol_supported(&request, &notification, &missing));
+        missing = response;
+        missing["oneOf"][0]["properties"]["type"]["enum"][0] = json!("chatgptDeviceCode");
+        assert!(!login_protocol_supported(&request, &notification, &missing));
+    }
+
     #[test]
     fn accepts_supported_releases_and_rejects_invalid_cli_output() {
         for version in ["0.153.4", "0.167.0-alpha.4.1", "0.177.4"] {
@@ -266,7 +357,7 @@ mod tests {
         }
     }
     #[test]
-    #[ignore = "only probes installed CLI version and help using empty temp directories"]
+    #[ignore = "probes installed CLI version, help and protocol schema using empty temp directories"]
     fn installed_cli_capabilities() {
         let runtime = discover_runtime().unwrap();
         eprintln!("{} / {}", runtime.source, runtime.codex_version);
