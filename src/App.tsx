@@ -197,6 +197,11 @@ function shortCode(id: string, accounts: SavedAccount[]) {
   return id.slice(-size);
 }
 
+// Notices can outlive the visibility setting that was active when an operation started.
+function noticeName(account: SavedAccount) {
+  return account.alias || account.email || "Codex 账号";
+}
+
 function identityHint(account: SavedAccount, accounts: SavedAccount[], usage?: SavedUsageState) {
   const workspace = usage?.snapshot?.account?.workspaceName;
   return [account.label, account.alias && account.email, workspace || "工作区暂不可用", "…" + shortCode(account.id, accounts)]
@@ -257,7 +262,7 @@ function ConfirmDialog({
         <span className="identity-hint" id="dialog-identity">{identity}</span>
         {isRename ? (
           <label className="dialog-field">
-            <span>本机别名 · 留空使用完整邮箱</span>
+            <span>本机别名 · 留空使用邮箱</span>
             <input
               autoFocus
               placeholder="例如 工作主号"
@@ -351,9 +356,11 @@ export default function App() {
   const [autoRefreshMinutes, setAutoRefreshMinutes] = useState<AutoRefreshMinutes>(initialAutoRefresh);
   const [storedAccounts, setSavedAccounts] = useState<SavedAccount[]>([]);
   const [savedUsage, setSavedUsage] = useState<Record<string, SavedUsageState>>({});
+  const [showEmails, setShowEmails] = useState(false);
+  const emailAction = showEmails ? "隐藏完整邮箱" : "显示完整邮箱";
   const savedAccounts = useMemo(
-    () => storedAccounts.map((a) => displayAccount(a, savedUsage[a.id]?.snapshot ?? null)),
-    [storedAccounts, savedUsage],
+    () => storedAccounts.map((a) => displayAccount(a, savedUsage[a.id]?.snapshot ?? null, showEmails)),
+    [storedAccounts, savedUsage, showEmails],
   );
   const [refreshingVault, setRefreshingVault] = useState(false);
   const [now, setNow] = useState(Date.now());
@@ -836,7 +843,7 @@ export default function App() {
           offline,
           force,
         });
-        setVaultNotice(`本地认证已切换到 ${account.label}。${offline ? "尚未验证在线授权。" : ""}`);
+        setVaultNotice(`本地认证已切换到 ${noticeName(account)}。${offline ? "尚未验证在线授权。" : ""}`);
         setRestartNeeded(!outcome.restartSucceeded);
         if (outcome.cleanupPending) reportCleanup("账号已切换，恢复记录待清理。请先重试恢复，无需再次切换。");
         setRestartMessage(
@@ -936,8 +943,8 @@ export default function App() {
         backgroundFailures.current.delete(account.id);
         setVaultNotice(
           outcome.currentAuthUpdated
-            ? `${account.label} 的当前登录和保险库已更新。请在方便时重启 Codex，让桌面端使用新授权。`
-            : `${account.label} 的保险库凭据已更新。切换到该账号后即可使用新授权。`,
+            ? `${noticeName(account)} 的当前登录和保险库已更新。请在方便时重启 Codex，让桌面端使用新授权。`
+            : `${noticeName(account)} 的保险库凭据已更新。切换到该账号后即可使用新授权。`,
         );
         if (outcome.currentAuthUpdated) {
           setRestartNeeded(true);
@@ -1025,8 +1032,8 @@ export default function App() {
           delete next[account.id];
           return next;
         });
-        if (warning) setVaultError({ message: `${account.label} 已移出账号列表。${warning}。` });
-        else setVaultNotice(`${account.label} 已从本机保险库删除。`);
+        if (warning) setVaultError({ message: `${noticeName(account)} 已移出账号列表。${warning}。` });
+        else setVaultNotice(`${noticeName(account)} 已从本机保险库删除。`);
       } catch (reason) {
         setVaultError(accountError(reason));
       } finally {
@@ -1077,7 +1084,8 @@ export default function App() {
   const activeAccount = sortedAccounts.find((account) => account.isActive) ?? null;
   operationBusyRef.current = operationBusy;
   const currentSnapshot = snapshotForAccount(snapshot, currentAccountId);
-  const currentName = activeAccount?.label ?? currentSnapshot?.account?.displayEmail ?? currentSnapshot?.account?.email ?? "未识别当前账号";
+  const currentName = activeAccount?.label || (showEmails && currentSnapshot?.account?.displayEmail)
+    || currentSnapshot?.account?.email || "未识别当前账号";
 
   const runBackgroundRefresh = useCallback(async () => {
     if (
@@ -1304,7 +1312,12 @@ export default function App() {
             </h1>
             <div className="active-line">
               <i className={"status-dot" + (!currentAccountId ? " unknown" : "")} />
-              当前登录 <strong className={!activeAccount?.alias && currentName.includes("@") ? "email-title" : undefined}
+              当前登录
+              <button className="email-toggle" aria-label={emailAction} title={emailAction}
+                aria-pressed={showEmails} onClick={() => setShowEmails((visible) => !visible)}>
+                <Icon name={showEmails ? "eye" : "eyeOff"} size={16} />
+              </button>
+              <strong className={!activeAccount?.alias && currentName.includes("@") ? "email-title" : undefined}
                 title={currentName}>{currentName}</strong>
             </div>
           </div>
@@ -1517,6 +1530,8 @@ export default function App() {
                   error: null,
                 };
                 const stale = isSnapshotStale(usage.snapshot, now);
+                const titleEmail = (showEmails && snapshotForAccount(usage.snapshot, account.id)?.account?.displayEmail)
+                  || account.email;
                 const plan = usage.snapshot?.account?.planType ?? account.planType;
                 const subscription = subscriptions[account.id];
                 const blocked = operationBusy || readOnly || account.identityPending || !!account.vaultIssue;
@@ -1530,7 +1545,9 @@ export default function App() {
                         <div>
                           <div className="account-title">
                             <h3 className={account.alias ? undefined : "email-title"}
-                              title={account.alias && account.email ? account.email : account.label}>{account.label}</h3>
+                              title={account.alias && titleEmail ? titleEmail : account.label}>
+                              {account.label}
+                            </h3>
                             <button className="alias-edit" title="设置别名" aria-label={`设置 ${account.label} 的别名`}
                               disabled={blocked} onClick={() => openAlias(account)}>
                               <Icon name="pencil" size={14} />

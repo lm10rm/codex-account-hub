@@ -10,16 +10,19 @@ const { displayAccount, parseAutoRefresh, snapshotForAccount, isSnapshotStale, q
   `data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`
 );
 
-test("default labels use only the matching full email and preserve existing aliases", () => {
+test("emails are masked until revealed and only use matching snapshots, with aliases taking priority", () => {
   const email = "a***@example.test";
   const saved = { id: "a", email, label: email };
   const snapshot = { accountId: "a", account: { displayEmail: "alice@example.test" } };
-  assert.equal(displayAccount(saved, snapshot).label, "alice@example.test");
+  assert.equal(displayAccount(saved, snapshot).label, email);
+  assert.equal(displayAccount(saved, snapshot, true).label, "alice@example.test");
   assert.equal(displayAccount(saved, snapshot).alias, "");
-  assert.equal(displayAccount({ ...saved, email: null, label: "Codex 账号" }, snapshot).label, "alice@example.test");
-  assert.equal(displayAccount(saved, { ...snapshot, accountId: "b" }).label, email);
+  assert.equal(displayAccount({ ...saved, email: null, label: "Codex 账号" }, snapshot, true).label, "alice@example.test");
+  assert.equal(displayAccount(saved, { ...snapshot, accountId: "b" }, true).label, email);
+  assert.equal(displayAccount(saved, null, true).label, email);
   assert.equal(displayAccount(saved, null).label, email);
   assert.equal(displayAccount({ ...saved, label: "项目组" }, snapshot).label, "项目组");
+  assert.equal(displayAccount({ ...saved, label: "项目组" }, snapshot, true).label, "项目组");
   assert.equal(saved.label, email);
 });
 

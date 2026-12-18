@@ -12,7 +12,7 @@ export function snapshotForAccount(snapshot: UsageSnapshot | null, accountId: st
   return snapshot && accountId && snapshot.accountId === accountId ? snapshot : null;
 }
 
-export function displayAccount(account: SavedAccount, snapshot: UsageSnapshot | null): SavedAccount {
+export function displayAccount(account: SavedAccount, snapshot: UsageSnapshot | null, showEmails = false): SavedAccount {
   // Older indexes used the masked email itself as the default label.
   const alias = account.label === (account.email ?? "Codex 账号") ? "" : account.label;
   const info = snapshotForAccount(snapshot, account.id)?.account;
@@ -20,7 +20,7 @@ export function displayAccount(account: SavedAccount, snapshot: UsageSnapshot | 
     ...account,
     alias,
     email: info?.email ?? account.email,
-    label: alias || info?.displayEmail || account.email || info?.email || "Codex 账号",
+    label: alias || (showEmails && info?.displayEmail) || account.email || info?.email || "Codex 账号",
   };
 }
 

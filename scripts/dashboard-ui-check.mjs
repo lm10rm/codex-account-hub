@@ -155,7 +155,7 @@ export async function invoke(command, args = {}) {
       if (state.pendingLogin) await state.pendingLogin;
       return { pausedIds: state.pausedIds, revision:state.revision, syncNeeded:state.syncNeeded, accounts: accounts.map(a => ({ ...a, identityPending: scenario === "pending" && a.id !== state.active, isActive: a.id === state.active })), currentAccountId: state.active, access: { mode: scenario === 'readonly' ? 'keyring' : 'file', reason: scenario === 'readonly' ? '只读模式' : null } };
     case 'discover_runtime': return { codexPath: 'fixture', codexHome: 'fixture', codexVersion: 'fixture', source: '桌面安装包', canLogin: true };
-    case 'load_usage_cache': return new URLSearchParams(location.search).get('scenario') === 'stale' ? { [accounts[0].id]: snapshot(accounts[0].id, true) } : {};
+    case 'load_usage_cache': return ['stale','aliases'].includes(scenario) ? { [accounts[0].id]: snapshot(accounts[0].id, true) } : {};
     case 'load_subscription_cache': {
       if (scenario !== 'online-subscription') return {};
       const accountId = accounts[0].id, now = Math.floor(Date.now() / 1000);
@@ -626,6 +626,17 @@ try {
     await page.goto(`${base}/?scenario=aliases`);
     await settled();
     const fullEmail = "alice.work+project.long.address@example.com";
+    const maskedEmail = "a***@example.com";
+    const reveal = page.getByRole("button", { name: "显示完整邮箱" });
+    const conceal = page.getByRole("button", { name: "隐藏完整邮箱" });
+    check(await row(maskedEmail).isVisible() && await page.locator(".active-line strong").innerText() === maskedEmail &&
+      await page.evaluate(() => window.__hubTest.state.tray.label === "a***@example.com"),
+      "启动读取缓存和刷新后，卡片、当前登录和托盘默认保持脱敏");
+    await capture("email-hidden");
+    await reveal.click();
+    check(await row(fullEmail).isVisible() && await row("测试账号 B").locator("h3").getAttribute("title") === "ben@example.com" &&
+      await page.evaluate(() => window.__hubTest.state.currentQueries === 1 && window.__hubTest.state.savedQueries === 1),
+      "点击眼睛立即显示已有邮箱，保留别名，不额外查询");
     await page.getByRole("button", {name:"紧凑列表"}).click();
     await row(fullEmail).locator("h3").hover();
     await capture("aliases");
@@ -638,6 +649,7 @@ try {
     await aliasInput.fill("  工作主号  ");
     await aliasInput.press("Enter");
     await row("工作主号").waitFor();
+    await conceal.click();
     await page.getByRole("button", {name:"刷新全部"}).click();
     await settled();
     check(await row("工作主号").locator("h3").getAttribute("title") === "a***@example.com"
@@ -657,9 +669,15 @@ try {
     check(await aliasInput.inputValue() === "工作主号", "Esc 取消后保留旧别名");
     await aliasInput.fill("");
     await page.getByRole("button", {name: "清除别名"}).click();
+    await row(maskedEmail).waitFor();
+    check(await row(maskedEmail).isVisible(), "隐藏状态下清除别名仍使用脱敏邮箱");
+    await reveal.click();
     await row(fullEmail).waitFor();
-    check(await row(fullEmail).locator(".active-badge").isVisible(), "清空恢复完整邮箱并保留当前账号状态");
+    check(await row(fullEmail).locator(".active-badge").isVisible(), "重新显示完整邮箱并保留当前账号状态");
     await page.getByRole("button", {name:"详细视图"}).click();
+    await page.reload();
+    await settled();
+    check(await reveal.isVisible() && await row(maskedEmail).isVisible(), "重启界面不记住显示完整邮箱的选择");
     await page.goto(`${base}/?scenario=vault-issue`);
     await settled();
     check((await row("测试账号 B").innerText()).includes("加密文件缺失") &&
