@@ -9,7 +9,7 @@ const source = (await readFile(new URL("../src/organize.ts", import.meta.url), "
 const { outputText } = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
 });
-const { stableRelease, organize, readGroups, readHistory, readSubscriptionDates, sample, retention } = await import(
+const { organize, readGroups, readHistory, readSubscriptionDates, sample, retention } = await import(
   "data:text/javascript;base64," + Buffer.from(outputText).toString("base64")
 );
 const id = "a".repeat(24),
@@ -78,20 +78,5 @@ test("only fresh default windows drive sorting and grouped samples", () => {
     const usage = {[id]: {snapshot:live}, [other]: old};
     for (const order of ["remaining","reset"])
       assert.equal(organize(accounts,usage,{},null,"",order,now*1000)[0].id,id);
-  }
-});
-
-test("update check compares components numerically and rejects untrusted tags", () => {
-  const release = { tag_name: "v1.10.2", draft: false, prerelease: false };
-  assert.equal(stableRelease(release, "1.9.0"), "v1.10.2");
-  assert.equal(stableRelease(release, "1.10.2"), null);
-  assert.equal(stableRelease(release, "2.0.0"), null);
-  for (const invalid of [
-    { prerelease: true },
-    { draft: true },
-    { tag_name: "v1.3.5-beta" },
-    { tag_name: "https://invalid.example" },
-  ]) {
-    assert.throws(() => stableRelease({ ...release, ...invalid }, "1.0.0"));
   }
 });

@@ -14,6 +14,7 @@ mod quota;
 mod recovery;
 mod runtime;
 mod subscription;
+mod updates;
 mod usage_cache;
 mod vault;
 
@@ -1280,6 +1281,8 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main_window(app);
         }))
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(updates::Updates::default())
         .manage(json_import::Imports::default())
         .manage(account_ops::Browser::default())
         .manage(OperationState::default())
@@ -1336,6 +1339,9 @@ pub fn run() {
             update_tray_current_account,
             notify_quota,
             open_release_page,
+            updates::check_update,
+            updates::install_update,
+            updates::cancel_update,
             diagnose_environment,
             subscription::load_subscription_cache,
             subscription::query_subscription,

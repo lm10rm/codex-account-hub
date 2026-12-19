@@ -92,6 +92,7 @@ export function GroupPanel({ org, close, account }: { org: Organizer; account: S
 }
 
 export function Settings({
+  setUpdating,
   org,
   theme,
   setTheme,
@@ -103,6 +104,7 @@ export function Settings({
   setAlerts,
   close,
 }: {
+  setUpdating: (busy: boolean) => void;
   org: Organizer;
   theme: "light" | "dark";
   setTheme: (v: "light" | "dark") => void;
@@ -173,7 +175,7 @@ export function Settings({
         )}
       </div>
       <LoginSettings />
-      <Updates />
+      <Updates setUpdating={setUpdating} />
       {org.writeError && <p role="alert">本地存储不可写，本次设置或历史变更可能未保存。</p>}
     </Panel>
   );

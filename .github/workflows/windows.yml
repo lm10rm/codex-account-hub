@@ -40,7 +40,7 @@ jobs:
           npm run test:ui
       - name: Build installer and verify PE versions
         run: ./scripts/package-windows.ps1
-      - name: Check installation and removal on a disposable runner
+      - name: Check installation, update mode and removal on a disposable runner
         run: |
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
           $dir = Join-Path $env:LOCALAPPDATA 'Codex Account Hub'
@@ -50,12 +50,27 @@ jobs:
           if ($install.ExitCode -ne 0) { throw 'Silent setup failed' }
           $exe = Join-Path $dir 'codex-account-hub.exe'
           if ((Get-Item -LiteralPath $exe).VersionInfo.ProductVersion -ne $version) { throw 'Unexpected installed version' }
+          $data = Join-Path $env:APPDATA 'local.codexaccounthub.desktop'
+          if (Test-Path -LiteralPath $data) { throw 'Expected clean application data' }
+          New-Item -ItemType Directory -Path $data | Out-Null
+          $marker = Join-Path $data 'update-test.txt'
+          'preserve' | Set-Content -LiteralPath $marker
+          # Exercise the updater's NSIS flags without launching the interactive application.
+          $update = Start-Process -FilePath $setup -ArgumentList '/P','/UPDATE' -WindowStyle Hidden -PassThru -Wait
+          if ($update.ExitCode -ne 0 -or (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion -ne $version -or
+              (Get-Content -LiteralPath $marker) -cne 'preserve') { throw 'Update or data preservation failed' }
           $remove = Start-Process -FilePath (Join-Path $dir 'uninstall.exe') -ArgumentList '/S' -WindowStyle Hidden -PassThru -Wait
           if ($remove.ExitCode -ne 0 -or (Test-Path -LiteralPath $exe)) { throw 'Uninstall failed' }
+      - name: Sign and verify the Windows update
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: ./scripts/prepare-update.ps1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-x64
-          path: src-tauri/target/release/bundle/nsis/*-setup.exe*
+          path: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && format('src-tauri/target/updates/{0}/*', github.ref_name) || 'src-tauri/target/release/bundle/nsis/*-setup.exe*' }}
           if-no-files-found: error
 
   draft:
@@ -76,5 +91,12 @@ jobs:
         run: |
           if ($env:GITHUB_REF_NAME -cnotmatch '^v\d+\.\d+\.\d+$') { throw 'Invalid version tag' }
           $files = @(Get-ChildItem -LiteralPath dist -File | ForEach-Object { $_.FullName })
-          if ($files.Count -ne 2) { throw 'Expected installer and checksum' }
-          gh release create $env:GITHUB_REF_NAME @files --repo $env:GITHUB_REPOSITORY --verify-tag --draft --title $env:GITHUB_REF_NAME --notes "Windows x64 · 未签名构建。请核对 SHA-256。"
+          $manifest = Get-Content -LiteralPath dist/latest.json -Raw | ConvertFrom-Json
+          $name = "Codex-Account-Hub_$($manifest.version)_x64-setup.exe"
+          if ($files.Count -ne 4 -or "v$($manifest.version)" -cne $env:GITHUB_REF_NAME) { throw 'Invalid update artifacts' }
+          foreach ($suffix in @('', '.sha256', '.sig')) {
+            if (!(Test-Path -LiteralPath "dist/$name$suffix" -PathType Leaf)) { throw 'Missing update asset' }
+          }
+          $notes = "$($manifest.notes)`n`nWindows x64 · 更新包已通过 Tauri 签名验证。手动安装请核对 SHA-256。"
+          $notes | Set-Content -LiteralPath release-notes.md -Encoding utf8NoBOM
+          gh release create $env:GITHUB_REF_NAME @files --repo $env:GITHUB_REPOSITORY --verify-tag --draft --title $env:GITHUB_REF_NAME --notes-file release-notes.md

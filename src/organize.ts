@@ -137,23 +137,3 @@ export function organize(
       return order === "remaining" ? y - x : x - y;
     });
 }
-
-export function stableRelease(data: unknown, installed: string): string | null {
-  if (
-    !data ||
-    typeof data !== "object" ||
-    !("tag_name" in data) ||
-    typeof data.tag_name !== "string" ||
-    !("draft" in data) ||
-    data.draft !== false ||
-    !("prerelease" in data) ||
-    data.prerelease !== false
-  )
-    throw Error("unexpected release");
-  const tag = data.tag_name;
-  if (!/^v?(0|[1-9]\d{0,7})\.(0|[1-9]\d{0,7})\.(0|[1-9]\d{0,7})$/.test(tag)) throw Error("invalid version");
-  const remote = tag.replace(/^v/, "").split(".").map(Number);
-  const local = installed.split(".").map(Number);
-  for (let i = 0; i < 3; i++) if (remote[i] !== local[i]) return remote[i] > local[i] ? tag : null;
-  return null;
-}

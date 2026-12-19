@@ -101,9 +101,25 @@ NSIS 使用当前用户安装模式，不需要管理员权限。
 
 签名模式要求主程序和安装包均有匹配指纹的有效签名和时间戳，校验失败时中止。默认构建不签名。签名会改变文件摘要，发布时须使用同一次构建的安装包和校验文件。
 
-`.github/workflows/windows.yml` 在 PR、main 推送、版本标签和手动触发时执行 Windows 测试。CI 用模拟 IPC 和 Edge 跑完整界面回归，构建后在干净的托管运行器上执行静默安装、版本检查和卸载。本地构建脚本不会安装或卸载应用。依赖真实 Codex 安装的三项 Rust 检查单独执行。
+`.github/workflows/windows.yml` 在 PR、main 推送、版本标签和手动触发时执行 Windows 测试。CI 用模拟 IPC 和 Edge 跑完整界面回归，构建后在干净的托管运行器上执行静默安装、版本检查、同版本覆盖安装和卸载。覆盖安装使用 `/P /UPDATE` 并检查应用数据目录中的测试文件是否保留。跨版本升级和自动重启仍需要在测试机上验证。本地构建脚本不会安装或卸载应用。
 
-仅推送与项目版本完全相符的 `vX.Y.Z` 标签才会准备未发布的 GitHub Release 草稿。构建任务只读，草稿任务有仓库内容写入权限。草稿默认带未签名安装包和校验值。如需签名发布，先替换两份草稿附件并同步修改说明，再进行人工验收和发布。客户端只在点击时调用 [GitHub 最新正式版接口](https://docs.github.com/en/rest/releases/releases#get-the-latest-release)，不接受响应中的下载地址。
+## 应用内更新
+
+v1.4.0 起使用 [Tauri Updater](https://v2.tauri.app/plugin/updater/) 和 GitHub Releases。应用内更新签名独立于 Windows Authenticode。必须先完成可选的 Windows 签名，再对最终安装包生成更新签名。
+
+1. 在 `docs/releases/vX.Y.Z.md` 中写本版更新说明，应用会以纯文本展示。缺省时显示版本和平台。修改 GitHub 草稿正文不会自动修改更新清单。
+2. 首次使用 CI 前，在 GitHub Actions 的仓库 Secrets 配置 `TAURI_SIGNING_PRIVATE_KEY`，其内容须为与 `src-tauri/tauri.conf.json` 中公钥匹配的 Tauri 私钥。如有签名密码，同时设置 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。只有推送版本标签的签名步骤会使用它们。请限制标签推送权限，妥善保留独立的加密备份。丢失私钥后原有客户端无法信任新密钥。
+3. 推送与项目版本完全相符的 `vX.Y.Z` 标签。CI 在只读构建任务中签名并通过本机回环服务测试下载、验签和篡改拦截，随后由独立写入任务生成未发布的草稿。缺少密钥或验签失败会中止发布。
+4. 人工核对安装包、`.exe.sha256`、`.exe.sig` 和 `latest.json` 四份附件后，将草稿发布为最新正式版。不要单独替换或重命名任何附件。版本清单地址为 `https://github.com/lm10rm/codex-account-hub/releases/latest/download/latest.json`。
+
+本机可用 PowerShell 7 生成相同的四份附件。下列命令不会安装或发布应用。
+
+```powershell
+./scripts/package-windows.ps1
+./scripts/prepare-update.ps1 -LocalKey
+```
+
+`-LocalKey` 从当前 Windows 用户的 `$HOME/.tauri/codex-account-hub.key.dpapi` 读取 DPAPI 加密的私钥。这个文件绑定本机用户，无法直接用作 GitHub Secret。省略开关时脚本使用上述环境变量。发布附件位于 `src-tauri/target/updates/vX.Y.Z/`。签名验证测试使用本地临时 HTTP 服务，不会启动安装包。首次手动安装 v1.4.0 后，才可从应用内升级到后续版本。
 
 ## App Server 协议探针
 
@@ -126,10 +142,10 @@ src/
   App.tsx                 React 界面与 Tauri IPC 调用
   styles.css              深浅主题与组件样式
   types.ts                前后端共享数据类型
-  organize.ts             过滤、排序、历史裁剪和稳定版本比较
+  organize.ts             过滤、排序和历史裁剪
   useOrganizer.ts         分组、历史记录及本地持久化
   Panels.tsx              设置、分组管理和趋势图
-  Updates.tsx             按需检查版本及打开固定发布页
+  Updates.tsx             更新确认、下载进度、取消及重试
   core/                   Node 协议探针核心
 
 src-tauri/src/
@@ -144,6 +160,7 @@ src-tauri/src/
   compatibility.rs        认证存储、配置及提交锁
   identity.rs             用户、工作区及登录会话一致性
   auth_file.rs            Windows 认证文件访问控制
+  updates.rs              稳定版检查、更新包验证及安装
   lib.rs                  Tauri commands 与操作互斥
 ```
 

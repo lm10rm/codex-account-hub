@@ -374,6 +374,7 @@ export default function App() {
   }, [reset]);
   const [panel, setPanel] = useState<"settings" | "trends" | "manage" | SavedAccount | null>(null);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
+  const [updating, setUpdating] = useState(false);
   const [alerts, setAlerts] = useState(() => localStorage.getItem("quota-alerts") === "on");
   const lastLive = useRef<UsageSnapshot | null>(null);
   const requests = useRef(new Map<string, Promise<UsageSnapshot>>());
@@ -415,6 +416,7 @@ export default function App() {
   });
   const readOnly = !access || !!access.reason || !runtime || !!runtimeError;
   const operationBusy =
+    updating ||
     importing ||
     chooseAddition ||
     addingAccount ||
@@ -1770,6 +1772,7 @@ export default function App() {
       </div>
       {panel === "settings" && (
         <Settings
+          setUpdating={setUpdating}
           org={org}
           theme={theme}
           setTheme={chooseTheme}

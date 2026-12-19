@@ -26,6 +26,9 @@ if (scenario === 'current-import') state.active = 'outside-account';
 state.browserCalls = [];
 state.copies = [];
 state.diagnosticReads = 0;
+state.updateChecks = 0;
+state.updateInstalls = [];
+state.offer = { version: "1.4.1", notes: "优化下载进度显示，改进网络异常提示。" };
 export function progress(requestId, phase) {
   for (const callback of state.listeners.get('login-progress') || []) callback({ payload: { requestId, phase } });
 }
@@ -74,6 +77,7 @@ window.__hubTest = { a, b, state, progress, advance: ms => offset += ms, emit: e
 `;
 const core = `
 import { state, accounts, snapshot, login } from 'virtual:hub-fixtures';
+export class Channel {}
 export async function invoke(command, args = {}) {
   const scenario = new URLSearchParams(location.search).get('scenario');
   switch (command) {
@@ -162,7 +166,7 @@ export async function invoke(command, args = {}) {
     case 'copy_login_url': state.copies.push(args); return;
     case 'get_diagnostics':
       state.diagnosticReads++;
-      return { version: '1.3.3', cli: 'fixture-cli', events: [
+      return { version: '1.4.0', cli: 'fixture-cli', events: [
         { at: Math.floor(Date.now() / 1000), account: '账号 …f0ab12', action: '额度查询', detail: 'account/read · TOKEN_REVOKED' },
       ] };
     case 'export_diagnostics': return 'downloads/test-diagnostics.json';
@@ -261,6 +265,16 @@ export async function invoke(command, args = {}) {
       };
     case 'update_tray_current_account': state.tray=args; return;
     case 'notify_quota': state.notifications.push(args.kind); return;
+    case 'check_update':
+      state.updateChecks++;
+      if (state.updateError) throw state.updateError;
+      return state.offer;
+    case 'install_update':
+      state.updateInstalls.push(args.version);
+      state.progress = args.progress;
+      args.progress.onmessage({ phase: 'downloading', received: 3 * 1024 ** 2, total: 4 * 1024 ** 2 });
+      return new Promise((resolve, reject) => { state.rejectUpdate = reject; });
+    case 'cancel_update': state.rejectUpdate('已取消下载。'); return;
     case 'open_release_page': state.opened=true; return;
     case 'diagnose_environment': return {version:'1.2.2',cli:'fixture',source:'桌面安装包',login:true,handshake:true,desktop:true,mode:'file',reason:null,pending:0,concurrency:3};
     default: throw new Error('Unexpected test command: ' + command);
@@ -322,14 +336,6 @@ try {
   browser = await chromium.launch({ channel: process.env.TEST_BROWSER_CHANNEL || "msedge", headless: true });
   const page = await browser.newPage({ viewport: { width: 1120, height: 760 } });
   await page.route("**/*", route => route.request().url().startsWith(base + "/") ? route.continue() : route.abort());
-  let updates = 0;
-  await page.route("https://api.github.com/repos/lm10rm/codex-account-hub/releases/latest", async (route) => {
-    updates++;
-    await route.fulfill({
-      headers: { "Access-Control-Allow-Origin": "*" },
-      json: { tag_name: "v2.0.0", draft: false, prerelease: false },
-    });
-  });
   const errors = [];
   if (process.env.DEBUG_HUB_UI) {
     page.on("request", (request) => console.log("REQUEST", request.url()));
@@ -381,6 +387,10 @@ try {
   check(await detailButton.getAttribute("aria-pressed") === "true" && !await page.locator(".compact").count(),
     "手动切换详细视图后重启保留选择");
   const settings = async () => page.getByRole("button", { name: "设置", exact: true }).click();
+  const capture = async (name) => {
+    if (process.env.HUB_PREVIEW)
+      await page.screenshot({ path: process.env.HUB_PREVIEW + "/" + name + ".png", fullPage: true });
+  };
   const closePanel = async () =>
     page.getByRole("dialog").getByRole("button", { name: "关闭", exact: true }).click();
   await settings();
@@ -391,10 +401,58 @@ try {
       .inputValue()) === "10",
     "首次默认 10 分钟刷新",
   );
-  check(updates === 0, "打开设置不会自动联网检查更新");
-  await page.getByRole("button", { name: "检查更新" }).click();
-  await page.getByText(/发现新版本 v2.0.0/).waitFor();
-  check(updates === 1 && !(await page.evaluate(() => window.__hubTest.state.opened)), "手动检查更新不会自动跳转");
+  check(await page.evaluate(() => !window.__hubTest.state.updateChecks), "打开设置不会自动联网检查更新");
+  const checkUpdate = page.getByRole("button", { name: "检查更新" });
+  await checkUpdate.click();
+  await page.getByRole("dialog", { name: "发现新版本 v1.4.1" }).waitFor();
+  await page.getByText("优化下载进度显示，改进网络异常提示。").waitFor();
+  await capture("update-offer");
+  check(await page.evaluate(() => {
+    const { updateChecks, opened, updateInstalls } = window.__hubTest.state;
+    return updateChecks === 1 && !opened && updateInstalls.length === 0;
+  }), "检查更新显示更新说明，确认前不下载、不跳转");
+  await page.getByRole("button", { name: "稍后" }).click();
+  await checkUpdate.click();
+  await page.getByRole("button", { name: "立即更新" }).click();
+  await page.getByText("正在下载 75%").waitFor();
+  await page.getByText("3.0 / 4.0 MB").waitFor();
+  await page.keyboard.press("Escape");
+  check(await page.getByRole("progressbar", { name: "下载进度" }).isVisible(), "下载期间按 Esc 不会丢失更新状态");
+  await capture("update-progress");
+  check(await page.evaluate(() => {
+    const { state, emit } = window.__hubTest;
+    const before = state.listCalls;
+    emit("tray-refresh-requested");
+    return before === state.listCalls;
+  }), "更新时暂停托盘触发的刷新");
+  await page.evaluate(() => window.__hubTest.state.progress.onmessage({phase: 'downloading', received: 1048576, total: null}));
+  await page.getByText("1.0 MB", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "取消下载" }).click();
+  await page.getByText("已取消下载。").waitFor();
+  await page.getByRole("button", { name: "重试更新" }).click();
+  await page.getByText("正在下载 75%").waitFor();
+  await page.evaluate(() => window.__hubTest.state.progress.onmessage({ phase: "verifying" }));
+  await page.getByText("正在验证更新包签名…").waitFor();
+  await page.evaluate(() => window.__hubTest.state.rejectUpdate("签名不符，已停止更新。"));
+  await page.getByText("签名不符，已停止更新。").waitFor();
+  check(await page.evaluate(() => window.__hubTest.state.updateInstalls.join(",") === "1.4.1,1.4.1"),
+    "未知大小、取消、重试和验签失败均可恢复，安装只传已确认的版本");
+  await page.getByRole("button", { name: "重试更新" }).click();
+  await page.getByText("正在下载 75%").waitFor();
+  await page.evaluate(() => window.__hubTest.state.progress.onmessage({ phase: "waiting" }));
+  await page.getByText(/正在等待其他操作完成/).waitFor();
+  await page.evaluate(() => window.__hubTest.state.progress.onmessage({ phase: "installing" }));
+  await page.getByText(/管理器即将重启/).waitFor();
+  check(!await page.getByRole("button", { name: "取消下载" }).count(), "进入安装阶段后隐藏取消按钮");
+  await page.evaluate(() => window.__hubTest.state.rejectUpdate("无法启动安装程序。"));
+  await page.getByText("无法启动安装程序。").waitFor();
+  await page.getByRole("button", { name: "稍后" }).click();
+  await page.evaluate(() => { window.__hubTest.state.offer = null; });
+  await checkUpdate.click();
+  await page.getByText("已是最新稳定版本。").waitFor();
+  await page.evaluate(() => { window.__hubTest.state.updateError = "检查更新失败"; });
+  await checkUpdate.click();
+  await page.getByText("检查更新失败", { exact: true }).waitFor();
   await page.getByRole("button", { name: /前往 GitHub/ }).click();
   check(await page.evaluate(() => window.__hubTest.state.opened), "只通过固定发布页命令打开更新");
   await closePanel();
@@ -403,10 +461,6 @@ try {
     "当前账号额度正确",
   );
 
-  const capture = async (name) => {
-    if (process.env.HUB_PREVIEW)
-      await page.screenshot({ path: process.env.HUB_PREVIEW + "/" + name + ".png", fullPage: true });
-  };
   await capture("detail");
   check(
     (await page.locator(".account-title").allTextContents()).join("|") === "测试账号 A当前账号|测试账号 B",
