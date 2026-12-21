@@ -69,6 +69,21 @@ npm run test:ui
 
 运行浏览器回归需要额外可用的 Playwright 模块，默认使用本机 Microsoft Edge。可设置 `PLAYWRIGHT_MODULE` 为已安装 Playwright 的模块目录，设置 `TEST_BROWSER_CHANNEL` 选择其他已安装浏览器渠道。测试构建仅保存在内存中，不覆盖正式 `dist/`，运行结束自动关闭浏览器和本机测试服务器。
 
+### 悬浮窗验证
+
+浏览器回归同时构建看板与悬浮窗入口，覆盖设置失败回滚、脱敏摘要、外部换号后的定向刷新、单击与双击、拖动、失焦收起和两种尺寸的布局。默认 Rust 测试覆盖位置计算、缩放、设置读写及权限清单。
+
+以下可选测试在 Windows 上通过 WebView2 加载编译后的 `hud.html`。先构建前端，再用 Tauri 的本地资源协议运行。测试使用临时配置目录、隐藏窗口和模拟额度，不运行主应用的启动逻辑，也不读取 Codex 账号。
+
+```powershell
+npm run build
+cargo test --locked --manifest-path src-tauri/Cargo.toml --features tauri/custom-protocol --lib packaged_hud_ipc -- --ignored
+```
+
+手工验收时还需确认关闭和最小化的区别，重复唤起管理器、右键菜单、跨屏拖动及拔掉副屏后的窗口位置，以及主窗口隐藏后额度刷新和更新提醒的行为。
+
+### 其他测试
+
 v0.9.0 的 Rust 生产解析器和 Node 探针共用 `test/fixtures/usage-multi.json`。该样例只包含虚构数据。浏览器回归还验证附加额度、最小窗口布局、诊断、托盘、提醒阈值与恢复去重。测试拦截通知命令，不会向 Windows 发送真实通知。
 
 发布前可在测试机安装 NSIS 包，确认任务栏区域显示当前账号摘要，并验证开启和关闭系统提醒的效果。开发进程的应用标识和安装后的快捷方式可能不同。
