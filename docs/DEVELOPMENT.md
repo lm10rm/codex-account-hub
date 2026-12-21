@@ -103,6 +103,23 @@ NSIS 使用当前用户安装模式，不需要管理员权限。
 
 `.github/workflows/windows.yml` 在 PR、推送 `v*` 标签或手动触发时执行 Windows 测试。单独推送 `main` 不会触发构建。CI 用模拟 IPC 和 Edge 跑完整界面回归，构建后在干净的托管运行器上执行静默安装、版本检查、同版本覆盖安装和卸载。覆盖安装使用 `/P /UPDATE` 并检查应用数据目录中的测试文件是否保留。跨版本升级和自动重启仍需要在测试机上验证。本地构建脚本不会安装或卸载应用。
 
+## 一键发版
+
+在 `main` 上完成版本修改、更新说明、测试和提交后，从仓库根目录选择一条命令运行。默认模式在公开发布前询问一次。**除 `--check` 和 `--help` 外，所有模式都会推送提交和版本标签，触发 GitHub Actions。**
+
+| 命令 | 行为 |
+| --- | --- |
+| `npm run release -- --check` | 仅在本地检查分支、工作区、仓库地址、版本、更新说明和已有标签，不联网 |
+| `npm run release` | 创建并核对草稿，在终端输入 `y` 或 `yes` 后发布为最新正式版。按回车、拒绝或无交互终端时保留草稿 |
+| `npm run release -- --draft` | 生成并核对草稿后停止 |
+| `npm run release -- --yes` | 所有校验通过后直接发布为最新正式版，无需确认 |
+
+首次使用请确认 Git 可推送到 `lm10rm/codex-account-hub`，安装 GitHub CLI 并运行 `gh auth login`。需要仓库写入权限、读取 Actions 构建产物和发布 Release 的权限。脚本优先使用 PATH 中的 `gh`，也支持本机已有的 `src-tauri/target/tooling/gh_2.108.0_windows_amd64/bin/gh.exe`。签名密钥仍由 CI 使用，配置见下节。
+
+脚本从 `package.json` 读取版本并核对 npm、Cargo、Tauri 和 `docs/releases/vX.Y.Z.md`。它将当前提交和标签一起推送，只等待同一标签、同一提交的 Windows 工作流。CI 验签成功后，脚本下载该次构建产物和草稿的四个附件，逐字节比对，再检查 SHA-256、更新说明、版本、签名文件和下载地址。确认后会再次核对本地提交、远端标签及草稿是否变化。
+
+中断或暂时断网后，在原提交上重新运行同一命令即可继续。已保留的草稿可用 `npm run release` 继续。构建失败时先在 Actions 查看原因，若为临时故障可重跑该次构建。需要改代码时请使用新版本号，脚本不会覆盖不同提交的同名标签，也不会重复发布。若 CI 产物已过期或草稿缺失，脚本会停止。
+
 ## 应用内更新
 
 v1.4.0 起使用 [Tauri Updater](https://v2.tauri.app/plugin/updater/) 和 GitHub Releases。应用内更新签名独立于 Windows Authenticode。必须先完成可选的 Windows 签名，再对最终安装包生成更新签名。
@@ -171,6 +188,6 @@ src-tauri/src/
 3. 确认源码与 Git 历史中不存在真实邮箱、JWT、OAuth token、auth.json 或 DPAPI 密文。
 4. 构建 NSIS 安装包。
 5. 在测试机验证升级、安装卸载、登录切换和通知。确认使用测试账号并事先保存任务。
-6. 推送对应版本标签后检查草稿，确认签名状态、附件及 SHA-256，再决定是否公开发布。
+6. 运行 `npm run release`，核对提交、更新说明和草稿校验结果，再决定是否公开发布。需要手动操作时按上面的应用内更新步骤执行。
 
 架构和安全边界分别见 [ARCHITECTURE.md](ARCHITECTURE.md) 与 [../SECURITY.md](../SECURITY.md)。
