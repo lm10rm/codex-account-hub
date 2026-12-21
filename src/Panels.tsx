@@ -7,6 +7,7 @@ import { Icon } from "./Icon";
 import { Updates } from "./Updates";
 import type { UpdateControls } from "./useUpdates";
 import { LoginSettings } from "./LoginFlow";
+import { HudSettings } from "./HudSettings";
 
 type Close = { close: () => void };
 export function Panel({ title, children, close }: { title: string; children: ReactNode } & Close) {
@@ -126,6 +127,7 @@ export function Settings({
           <option value="dark">深色</option>
         </select>
       </label>
+      <HudSettings />
       <label className="pref">
         额度自动刷新
         <select value={interval} onChange={(e) => setInterval(Number(e.target.value) as AutoRefreshMinutes)}>

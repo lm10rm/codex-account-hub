@@ -1,0 +1,34 @@
+.hud-settings {
+  border-top: 1px solid var(--border);
+  font-size: 13px;
+}
+.hud-settings summary {
+  padding: 14px 0;
+  font-weight: 600;
+  cursor: pointer;
+}
+.hud-settings summary::marker,
+.hud-settings [role="status"] {
+  color: var(--accent);
+}
+.hud-settings .pref {
+  padding: 10px 0;
+}
+.hud-settings .hud-opacity {
+  display: grid;
+  grid-template-columns: 1fr 3.5em;
+  align-items: center;
+  text-align: right;
+  width: min(60%, 230px);
+  color: var(--text-secondary);
+}
+.hud-settings input[type="range"] {
+  cursor: pointer;
+  margin: 0;
+}
+.hud-settings [role="alert"] {
+  color: var(--danger);
+}
+.hud-settings p[role="alert"] {
+  margin: 0 0 10px;
+}

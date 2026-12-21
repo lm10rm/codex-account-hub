@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { createServer } from "node:http";
 import { build } from "vite";
+import { checkHud } from "./hud-ui-check.mjs";
 
 // Browser integration tests use a virtual IPC adapter; no Tauri process or real account is accessed.
 const require = createRequire(import.meta.url);
@@ -36,7 +37,12 @@ state.copies = [];
 state.diagnosticReads = 0;
 state.updateChecks = 0;
 state.updateInstalls = [];
-state.offer = { version: "1.4.3", notes: ${JSON.stringify(releaseNotes)} };
+state.offer = { version: "1.4.4", notes: ${JSON.stringify(releaseNotes)} };
+state.hudSettings = {
+  enabled: location.pathname === "/hud.html", style: "ball", alwaysOnTop: true,
+  snap: true, opacity: 90, rememberPosition: true,
+};
+state.hudCommands = [];
 export function progress(requestId, phase) {
   for (const callback of state.listeners.get('login-progress') || []) callback({ payload: { requestId, phase } });
 }
@@ -84,7 +90,7 @@ export function snapshot(id, old = false) {
 window.__hubTest = { a, b, state, progress, advance: ms => {
   offset += ms;
   if (scenario === 'updates') sessionStorage.setItem('update-clock', String(offset));
-}, emit: event => { for (const callback of state.listeners.get(event) || []) callback({}); } };
+}, emit: (event, payload) => { for (const callback of state.listeners.get(event) || []) callback({payload}); } };
 `;
 const core = `
 import { state, accounts, snapshot, login } from 'virtual:hub-fixtures';
@@ -92,6 +98,25 @@ export class Channel {}
 export async function invoke(command, args = {}) {
   const scenario = new URLSearchParams(location.search).get('scenario');
   switch (command) {
+    case 'get_hud_settings': return state.hudSettings;
+    case 'set_hud_settings':
+      if (state.denySave) throw new Error("test write failure");
+      state.hudSettings = args.settings;
+      window.__hubTest.emit("hud-settings-changed", args.settings);
+      return args.settings;
+    case 'reset_hud_position': state.hudReset = true; return;
+    case 'publish_hud': state.published = args.summary; return;
+    case 'hud_init': {
+      const now = Math.floor(Date.now()/1000);
+      return { settings: state.hudSettings, summary: {
+        theme: "light", label: "工作号", status: "ready", windows: [
+          { remainingPercent: 68, windowDurationMins: 300, resetsAt: now + 5040 },
+          { remainingPercent: 42, windowDurationMins: 10080, resetsAt: now + 280800 },
+        ], capturedAt: now - 120, canRefresh: true,
+      }};
+    }
+    case 'hud_menu': case 'hud_drag': case 'hud_open_main': case 'hud_refresh': case 'hud_expand':
+      state.hudCommands.push([command, args]); return;
     case 'recovery_status': return { messages: scenario === 'startup-recovery' ? ['恢复记录暂时无法处理，请重试恢复'] : [], needsAttention: scenario === 'startup-recovery', restartSuggested: scenario === 'restart-needed' };
     case 'retry_recovery': state.recoveryCalls++; return { messages: ['已从加密恢复记录还原上次有效登录。'], needsAttention: false, restartSuggested: true };
     case 'restart_codex':
@@ -325,7 +350,9 @@ const bundle = await build({
       },
     },
   ],
-  build: { write: false, minify: false },
+  build: { write: false, minify: false, rollupOptions: {
+    input: ["index.html", "hud.html"].map(file => fileURLToPath(new URL("../" + file, import.meta.url))),
+  } },
 });
 const assets = new Map(
   bundle.output.map((item) => [item.fileName, item.type === "chunk" ? item.code : item.source]),
@@ -421,7 +448,7 @@ try {
   check(!await autoUpdate.isChecked() && await page.evaluate(() => !window.__hubTest.state.updateChecks),
     "关闭自动检查后打开设置不请求更新");
   const checkUpdate = page.getByRole("button", { name: "检查更新" });
-  const updateDialog = page.getByRole("dialog", { name: "发现新版本 v1.4.3" });
+  const updateDialog = page.getByRole("dialog", { name: "发现新版本 v1.4.4" });
   const checkReleaseNotes = async (source) => {
     const notes = updateDialog.locator(".update-notes");
     const items = notes.locator("ul > li");
@@ -472,7 +499,7 @@ try {
   await page.getByText("正在验证更新包签名…").waitFor();
   await page.evaluate(() => window.__hubTest.state.rejectUpdate("签名不符，已停止更新。"));
   await page.getByText("签名不符，已停止更新。").waitFor();
-  check(await page.evaluate(() => window.__hubTest.state.updateInstalls.join(",") === "1.4.3,1.4.3"),
+  check(await page.evaluate(() => window.__hubTest.state.updateInstalls.join(",") === "1.4.4,1.4.4"),
     "未知大小、取消、重试和验签失败均可恢复，安装只传已确认的版本");
   await page.getByRole("button", { name: "重试更新" }).click();
   await page.getByText("正在下载 75%").waitFor();
@@ -1737,7 +1764,7 @@ try {
   await settled();
   check(await checks() === 1 && !await updateDialog.count(), "一天后检查，跳过的版本不再自动弹窗");
   await page.evaluate(() => {
-    window.__hubTest.state.offer.version = "1.4.4";
+    window.__hubTest.state.offer.version = "1.4.5";
     window.__hubTest.state.offer.notes = [
       "1. 查看[说明](https://example.invalid/notes)",
       "2. 预览![图片](https://example.invalid/image.png)",
@@ -1749,7 +1776,7 @@ try {
   });
   await tickUpdates(25 * hour);
   await settled();
-  const nextUpdate = page.getByRole("dialog", { name: "发现新版本 v1.4.4" });
+  const nextUpdate = page.getByRole("dialog", { name: "发现新版本 v1.4.5" });
   check(await checks() === 2 && !await nextUpdate.count(), "窗口失焦后后台检查不弹窗");
   await page.evaluate(() => {
     delete document.hasFocus;
@@ -1806,6 +1833,7 @@ try {
   await settled();
   check(await checks() === 1 && !await updateDialog.count(),
     "检查中关闭自动检查，迟到的结果不打断用户，次日不再自动检查");
+  await checkHud({ page, base, settings, closePanel, settled, capture, check });
   assert.deepEqual(errors, [], "浏览器没有未捕获异常");
 } finally {
   await browser?.close();
