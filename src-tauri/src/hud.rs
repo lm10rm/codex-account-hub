@@ -18,6 +18,14 @@ enum Style {
     Bar,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum View {
+    #[default]
+    Compact,
+    Guide,
+    Detail,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct Settings {
@@ -32,7 +40,7 @@ pub(crate) struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             style: Style::Ball,
             always_on_top: true,
             snap: true,
@@ -46,6 +54,35 @@ impl Default for Settings {
 struct Preferences {
     settings: Settings,
     position: Option<Point>,
+    #[serde(default, rename = "guideSeen")]
+    guide_seen: bool,
+}
+
+impl Preferences {
+    fn read(path: &Path) -> Option<Self> {
+        recovery::checked_path(path).ok()?;
+        let bytes = match std::fs::read(path) {
+            // Only a missing file (new install or upgrade from pre-HUD versions)
+            // enables the default without a saved choice.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Self::default()),
+            result => result.ok()?,
+        };
+        let mut prefs = serde_json::from_slice::<Self>(&bytes).ok()?;
+        if !prefs.settings.remember_position {
+            prefs.position = None;
+        }
+        (50..=100)
+            .contains(&prefs.settings.opacity)
+            .then_some(prefs)
+    }
+
+    fn initial_view(&self) -> View {
+        if self.guide_seen {
+            View::Compact
+        } else {
+            View::Guide
+        }
+    }
 }
 
 #[derive(Default)]
@@ -56,7 +93,7 @@ struct Session {
     creating: bool,
     generation: u64,
     ready: bool,
-    expanded: bool,
+    view: View,
     anchor: Option<Point>,
 }
 
@@ -68,15 +105,14 @@ pub(crate) struct State {
 impl State {
     pub fn load(dir: &Path) -> Self {
         let path = dir.join("hud-settings.json");
-        let mut prefs = recovery::checked_path(&path)
-            .ok()
-            .and_then(|_| std::fs::read(&path).ok())
-            .and_then(|bytes| serde_json::from_slice::<Preferences>(&bytes).ok())
-            .filter(|p| (50..=100).contains(&p.settings.opacity))
-            .unwrap_or_default();
-        if !prefs.settings.remember_position {
-            prefs.position = None;
-        }
+        // A corrupt or inaccessible preference must not override a possible opt-out.
+        let prefs = Preferences::read(&path).unwrap_or_else(|| Preferences {
+            settings: Settings {
+                enabled: false,
+                ..Settings::default()
+            },
+            ..Preferences::default()
+        });
         Self {
             path,
             session: Mutex::new(Session {
@@ -92,6 +128,13 @@ impl State {
 
     pub fn enabled(&self) -> bool {
         self.data().prefs.settings.enabled
+    }
+
+    fn remember_guide(&self) {
+        // A read-only disk should not make the guide reappear throughout this session.
+        if self.save(|prefs| prefs.guide_seen = true).is_err() {
+            self.data().prefs.guide_seen = true;
+        }
     }
 
     // The summary and the detail card's temporary location never go to disk.
@@ -134,7 +177,7 @@ pub(crate) fn set_hud_settings(app: AppHandle, settings: Settings) -> Result<Set
         let active = state.data().requested;
         if active {
             let _ = app.emit_to("hud", "hud-collapse", ());
-            if resize(&window, false).is_err() {
+            if resize(&window, View::Compact).is_err() {
                 hide(&app);
             }
         }
@@ -162,15 +205,15 @@ pub(crate) fn publish_hud(app: AppHandle, summary: Value) -> Result<(), String> 
         .map_err(|_| "无法更新悬浮窗".into())
 }
 
-fn resize(window: &WebviewWindow, expanded: bool) -> tauri::Result<()> {
+fn resize(window: &WebviewWindow, view: View) -> tauri::Result<()> {
     let state = window.state::<State>();
     let (settings, anchor) = {
         let data = state.data();
         (data.prefs.settings, data.anchor)
     };
-    let anchor = layout::apply(window, settings, anchor, expanded)?;
+    let anchor = layout::apply(window, settings, anchor, view)?;
     let mut data = state.data();
-    data.expanded = expanded;
+    data.view = view;
     data.anchor = Some(anchor);
     Ok(())
 }
@@ -182,13 +225,17 @@ fn present(window: &WebviewWindow) {
     {
         return;
     }
-    if resize(window, false).and_then(|_| window.show()).is_err() {
+    let state = app.state::<State>();
+    let view = state.data().prefs.initial_view();
+    if resize(window, view).and_then(|_| window.show()).is_err() {
         hide(app);
+    } else if view == View::Guide {
+        state.remember_guide();
     }
 }
 
 fn builder(app: &AppHandle, settings: Settings) -> WebviewWindowBuilder<'_, tauri::Wry, AppHandle> {
-    let (width, height) = layout::logical_size(settings.style, false);
+    let (width, height) = layout::logical_size(settings.style, View::Compact);
     WebviewWindowBuilder::new(app, "hud", WebviewUrl::App("hud.html".into()))
         .title("Codex Account Hub · 悬浮窗")
         .inner_size(width, height)
@@ -307,7 +354,12 @@ pub(crate) fn hud_expand(window: WebviewWindow, expanded: bool) -> Result<(), St
     if !window.state::<State>().data().requested {
         return Ok(());
     }
-    resize(&window, expanded).map_err(|_| "悬浮窗尺寸调整失败")?;
+    let view = if expanded {
+        View::Detail
+    } else {
+        View::Compact
+    };
+    resize(&window, view).map_err(|_| "悬浮窗尺寸调整失败")?;
     if expanded {
         let _ = window.set_focus();
     }
@@ -319,6 +371,14 @@ pub(crate) fn hud_open_main(app: AppHandle) {
     show_main_window(&app);
 }
 
+// Give the HUD a single opt-out command. Only the main window can set arbitrary preferences.
+#[tauri::command]
+pub(crate) fn hud_disable(app: AppHandle) -> Result<(), String> {
+    let mut settings = app.state::<State>().data().prefs.settings;
+    settings.enabled = false;
+    set_hud_settings(app, settings).map(|_| ())
+}
+
 #[tauri::command]
 pub(crate) fn hud_refresh(app: AppHandle) -> Result<(), String> {
     app.emit_to("main", "hud-refresh-requested", ())
@@ -327,7 +387,13 @@ pub(crate) fn hud_refresh(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 pub(crate) fn hud_drag(window: WebviewWindow) -> Result<(), String> {
-    let expanded = window.state::<State>().data().expanded;
+    let mut view = window.state::<State>().data().view;
+    if view == View::Guide {
+        // Keep the original compact anchor under the pointer during a first drag.
+        view = View::Compact;
+        resize(&window, view).map_err(|_| "无法收起悬浮窗引导")?;
+        let _ = window.emit_to("hud", "hud-collapse", ());
+    }
     window.start_dragging().map_err(|_| "无法移动悬浮窗")?;
     // On Windows start_dragging posts a non-client mouse message and returns immediately.
     // Only sample the final position once the native move loop has released the mouse.
@@ -352,12 +418,12 @@ pub(crate) fn hud_drag(window: WebviewWindow) -> Result<(), String> {
             };
             let settings = {
                 let data = state.data();
-                if !data.requested || data.expanded != expanded {
+                if !data.requested || data.view != view {
                     return;
                 }
                 data.prefs.settings
             };
-            if let Ok(anchor) = layout::after_drag(&window, settings, pos, expanded) {
+            if let Ok(anchor) = layout::after_drag(&window, settings, pos, view) {
                 state.data().anchor = Some(anchor);
                 if settings.remember_position {
                     let _ = state.save(|prefs| prefs.position = Some(anchor));
@@ -399,7 +465,8 @@ fn context_menu(window: &WebviewWindow) -> tauri::Result<()> {
             &Submenu::with_items(window, "切换悬浮样式", true, &[&ball, &bar])?,
             &check("hud-top", "始终置顶", settings.always_on_top)?,
             &PredefinedMenuItem::separator(window)?,
-            &plain("hud-hide", "隐藏悬浮窗", true)?,
+            &plain("hud-hide", "暂时隐藏", true)?,
+            &plain("hud-disable", "关闭悬浮窗功能", true)?,
         ],
     )?;
     window.popup_menu(&menu)
@@ -424,6 +491,14 @@ pub(crate) fn on_menu(app: &AppHandle, id: &str) {
             }
         }
         "hud-hide" => hide(app),
+        "hud-disable" => {
+            if hud_disable(app.clone()).is_err()
+                && let Some(window) = app.get_webview_window("hud")
+                && resize(&window, View::Guide).is_ok()
+            {
+                let _ = app.emit_to("hud", "hud-disable-failed", ());
+            }
+        }
         "hud-open" => show_main_window(app),
         "hud-refresh" => {
             let _ = hud_refresh(app.clone());
@@ -449,14 +524,63 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn opt_in_and_serialized_defaults_match_the_dashboard() {
+    fn serialized_defaults_match_the_dashboard() {
         assert_eq!(
             serde_json::to_value(Settings::default()).unwrap(),
             json!({
-                "enabled": false, "style": "ball", "alwaysOnTop": true,
+                "enabled": true, "style": "ball", "alwaysOnTop": true,
                 "snap": true, "opacity": 90, "rememberPosition": true
             })
         );
+    }
+
+    #[test]
+    fn absent_preferences_show_the_guide_only_after_first_presentation() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = State::load(dir.path());
+        assert!(state.enabled());
+        assert_eq!(state.data().prefs.initial_view(), View::Guide);
+        assert!(!state.path.exists());
+        // Editing settings or returning to the dashboard before a pending window
+        // loads must not count as viewing the guide.
+        state.save(|p| p.settings.style = Style::Bar).unwrap();
+        let reopened = State::load(dir.path());
+        assert_eq!(reopened.data().prefs.initial_view(), View::Guide);
+        reopened.remember_guide();
+        assert_eq!(reopened.data().prefs.initial_view(), View::Compact);
+        let persisted = State::load(dir.path());
+        assert_eq!(persisted.data().prefs.initial_view(), View::Compact);
+        assert_eq!(persisted.data().prefs.settings.style, Style::Bar);
+        persisted.save(|p| p.settings.enabled = false).unwrap();
+        let disabled = State::load(dir.path());
+        assert!(!disabled.enabled());
+        disabled.save(|p| p.settings.enabled = true).unwrap();
+        assert_eq!(
+            State::load(dir.path()).data().prefs.initial_view(),
+            View::Compact
+        );
+    }
+
+    #[test]
+    fn old_files_without_guide_state_preserve_explicit_choices() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hud-settings.json");
+        for enabled in [false, true] {
+            let old = json!({
+                "settings": {"enabled":enabled, "style":"bar", "opacity":75, "snap":false},
+                "position":{"x": -1200,"y":70}
+            });
+            std::fs::write(&path, old.to_string()).unwrap();
+            let state = State::load(dir.path());
+            let prefs = state.data().prefs;
+            assert_eq!(prefs.settings.enabled, enabled);
+            assert_eq!(prefs.settings.style, Style::Bar);
+            assert_eq!(prefs.settings.opacity, 75);
+            assert!(!prefs.settings.snap);
+            assert_eq!(prefs.position, Some(Point::new(-1200, 70)));
+            assert!(!prefs.guide_seen);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), old.to_string());
+        }
     }
 
     #[test]
@@ -495,8 +619,11 @@ mod tests {
             assert!(!State::load(dir.path()).enabled());
         }
         let state = State::load(&dir.path().join("hud-settings.json"));
-        assert!(state.save(|p| p.settings.enabled = true).is_err());
-        assert!(!state.enabled());
+        let before = state.enabled();
+        assert!(state.save(|p| p.settings.enabled = !before).is_err());
+        assert_eq!(state.enabled(), before);
+        state.remember_guide();
+        assert_eq!(state.data().prefs.initial_view(), View::Compact);
     }
 
     #[test]

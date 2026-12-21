@@ -11,7 +11,7 @@ export interface HudSettings {
 }
 
 export const DEFAULT_HUD_SETTINGS: HudSettings = {
-  enabled: false,
+  enabled: true,
   style: "ball",
   alwaysOnTop: true,
   snap: true,

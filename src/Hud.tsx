@@ -11,6 +11,11 @@ interface HudState {
   summary: HudSummary | null;
 }
 
+interface GuidePosition {
+  above: boolean;
+  right: boolean;
+}
+
 const waiting: HudSummary = {
   theme: "light", label: "Codex", status: "loading", windows: [], capturedAt: null, canRefresh: false,
 };
@@ -68,6 +73,8 @@ export default function Hud() {
   const [summary, setSummary] = useState<HudSummary>(waiting);
   const [now, setNow] = useState(Date.now);
   const [expanded, setExpanded] = useState(false);
+  const [guide, setGuide] = useState<GuidePosition | null>(null);
+  const [disableState, setDisableState] = useState<"idle" | "saving" | "failed">("idle");
   const [refreshFailed, setRefreshFailed] = useState(false);
   const clickTimer = useRef<number | undefined>(undefined);
   const menuOpen = useRef(false);
@@ -77,6 +84,8 @@ export default function Hud() {
   const collapse = useCallback(() => {
     window.clearTimeout(clickTimer.current);
     setExpanded(false);
+    setGuide(null);
+    setDisableState("idle");
   }, []);
 
   useEffect(() => {
@@ -107,6 +116,12 @@ export default function Hud() {
           gotSummary = true;
           update(summary);
         }),
+        subscribe<GuidePosition>("hud-guide", position => {
+          window.clearTimeout(clickTimer.current);
+          setExpanded(false);
+          setGuide(position);
+        }),
+        subscribe("hud-disable-failed", () => setDisableState("failed")),
         subscribe("hud-collapse", collapse),
       ]);
       if (disposed) return;
@@ -127,6 +142,8 @@ export default function Hud() {
 
   const resize = useCallback((open: boolean) => {
     window.clearTimeout(clickTimer.current);
+    setGuide(null);
+    setDisableState("idle");
     setNow(Date.now());
     setExpanded(open);
     void invoke("hud_expand", { expanded: open }).catch(collapse);
@@ -139,7 +156,9 @@ export default function Hud() {
       if (expanded && !menuOpen.current) resize(false);
     };
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") dismiss();
+      if (event.key !== "Escape") return;
+      if (guide && disableState !== "saving") resize(false);
+      else dismiss();
     };
     // Only the local reset countdown changes here. Queries belong to the dashboard.
     const timer = window.setInterval(tick, 30_000);
@@ -154,13 +173,14 @@ export default function Hud() {
       window.removeEventListener("blur", dismiss);
       window.removeEventListener("keydown", onKey);
     };
-  }, [expanded, resize]);
+  }, [expanded, resize, guide, disableState]);
 
   function pointerDown(event: PointerEvent<HTMLElement>) {
     if (event.button !== 0 || !event.isPrimary) return;
+    window.clearTimeout(clickTimer.current);
+    if ((event.target as Element).closest(".hud-guide")) return;
     const target = (event.target as Element).closest("button") ?? event.currentTarget;
     if (target.classList.contains("hud-refresh")) return;
-    window.clearTimeout(clickTimer.current);
     dragged.current = false;
     start.current = { id: event.pointerId, x: event.clientX, y: event.clientY, target };
     target.setPointerCapture(event.pointerId);
@@ -185,7 +205,7 @@ export default function Hud() {
   }
 
   function openMain(event: MouseEvent<HTMLElement>) {
-    if (dragged.current || (event.target as Element).closest(".hud-refresh")) return;
+    if (dragged.current || (event.target as Element).closest(".hud-refresh, .hud-guide")) return;
     window.clearTimeout(clickTimer.current);
     void invoke("hud_open_main").catch(() => undefined);
   }
@@ -203,6 +223,12 @@ export default function Hud() {
     void invoke("hud_refresh").catch(() => setRefreshFailed(true));
   }
 
+  function disableHud() {
+    window.clearTimeout(clickTimer.current);
+    setDisableState("saving");
+    void invoke("hud_disable").then(collapse).catch(() => setDisableState("failed"));
+  }
+
   // Avoid flashing a light ball before the native window supplies its style.
   if (!settings) return null;
   const quotas = summary.windows.map((item, i) => presentQuota(item, i, now));
@@ -211,6 +237,8 @@ export default function Hud() {
   const [caption, short, emptyMessage] = statusText[status];
   const showNumbers = lowest && (status === "ready" || (status === "blocked" && lowest.value === 0));
   const loading = status === "loading";
+  const saving = disableState === "saving";
+  const surfaceStyle = { opacity: settings.opacity / 100 };
   const toggleProps = {
     "aria-label": expanded ? "收起额度详情" : "展开额度详情",
     "aria-expanded": expanded,
@@ -220,13 +248,14 @@ export default function Hud() {
   return (
     <main
       className="hud" data-theme={summary.theme} data-style={settings.style} data-status={status}
-      style={{ opacity: settings.opacity / 100 }}
+      data-guide={guide ? (guide.above ? "above" : "below") : undefined}
+      data-align={guide ? (guide.right ? "right" : "left") : undefined}
       onPointerDown={pointerDown} onPointerMove={pointerMove}
       onPointerUp={() => { start.current = null; }} onPointerCancel={() => { start.current = null; }}
       onDoubleClick={openMain} onContextMenu={menu}
     >
       {expanded ? (
-        <section className="hud-shell hud-detail" aria-label="当前账号额度">
+        <section className="hud-shell hud-detail" aria-label="当前账号额度" style={surfaceStyle}>
           <button className="hud-heading" {...toggleProps}>
             <Emblem />
             <strong className="hud-label" title={summary.label}>{summary.label}</strong>
@@ -253,7 +282,7 @@ export default function Hud() {
           </footer>
         </section>
       ) : settings.style === "bar" ? (
-        <button className="hud-shell hud-bar" {...toggleProps}>
+        <button className="hud-shell hud-bar" style={surfaceStyle} {...toggleProps}>
           <Emblem />
           <strong className="hud-label" title={summary.label}>{summary.label}</strong>
           {showNumbers ? quotas.map((q, i) => (
@@ -265,13 +294,36 @@ export default function Hud() {
           <span className="hud-chevron" />
         </button>
       ) : (
-        <button className="hud-shell hud-ball" {...toggleProps} data-tone={showNumbers ? lowest.tone : "unknown"}>
+        <button className="hud-shell hud-ball" style={surfaceStyle} {...toggleProps} data-tone={showNumbers ? lowest.tone : "unknown"}>
           <span className="hud-ring" style={{ background: `conic-gradient(currentColor ${showNumbers ? lowest.amount : "0%"}, var(--rail) 0)` }} />
           <span className="hud-face">
             <small>{showNumbers ? lowest.brief : "Codex"}</small>
             <b>{showNumbers ? lowest.text : short}</b>
           </span>
         </button>
+      )}
+      {guide && (
+        <section className="hud-shell hud-guide" aria-label="悬浮窗使用提示">
+          <header>
+            <Emblem />
+            <strong>桌面悬浮窗已开启</strong>
+            <button aria-label="关闭引导" disabled={saving} onClick={() => resize(false)}>
+              <Icon name="close" size={16} />
+            </button>
+          </header>
+          <dl>
+            <dt>单击</dt><dd>查看额度详情</dd>
+            <dt>双击</dt><dd>返回管理器</dd>
+            <dt>按住拖动</dt><dd>移动悬浮窗</dd>
+          </dl>
+          {disableState === "failed"
+            ? <p role="alert">未能保存，请重试。</p>
+            : <p>可在「设置 → 悬浮窗」中关闭</p>}
+          <footer>
+            <button disabled={saving} onClick={disableHud}>{saving ? "正在关闭…" : "关闭悬浮窗"}</button>
+            <button disabled={saving} onClick={() => resize(false)}>知道了</button>
+          </footer>
+        </section>
       )}
     </main>
   );

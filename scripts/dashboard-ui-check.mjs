@@ -38,8 +38,9 @@ state.diagnosticReads = 0;
 state.updateChecks = 0;
 state.updateInstalls = [];
 state.offer = { version: "1.4.4", notes: ${JSON.stringify(releaseNotes)} };
+// Keep the user's opt-out across simulated dashboard restarts.
 state.hudSettings = {
-  enabled: location.pathname === "/hud.html", style: "ball", alwaysOnTop: true,
+  enabled: sessionStorage.getItem("test-hud-enabled") !== "false", style: "ball", alwaysOnTop: true,
   snap: true, opacity: 90, rememberPosition: true,
 };
 state.hudCommands = [];
@@ -99,14 +100,21 @@ export async function invoke(command, args = {}) {
   const scenario = new URLSearchParams(location.search).get('scenario');
   switch (command) {
     case 'get_hud_settings': return state.hudSettings;
-    case 'set_hud_settings':
+    case 'hud_disable':
+    case 'set_hud_settings': {
+      const disable = command === 'hud_disable';
+      if (disable) state.hudCommands.push([command, args]);
       if (state.denySave) throw new Error("test write failure");
-      state.hudSettings = args.settings;
-      window.__hubTest.emit("hud-settings-changed", args.settings);
-      return args.settings;
+      if (disable) window.__hubTest.emit("hud-collapse");
+      state.hudSettings = disable ? { ...state.hudSettings, enabled: false } : args.settings;
+      sessionStorage.setItem("test-hud-enabled", String(state.hudSettings.enabled));
+      window.__hubTest.emit("hud-settings-changed", state.hudSettings);
+      return disable ? undefined : state.hudSettings;
+    }
     case 'reset_hud_position': state.hudReset = true; return;
     case 'publish_hud': state.published = args.summary; return;
     case 'hud_init': {
+      if (scenario === 'hud-guide') window.__hubTest.emit("hud-guide", { above: true, right: true });
       const now = Math.floor(Date.now()/1000);
       return { settings: state.hudSettings, summary: {
         theme: "light", label: "工作号", status: "ready", windows: [

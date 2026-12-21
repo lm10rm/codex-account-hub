@@ -164,6 +164,70 @@ html, body, #root { height: 100%; margin: 0; overflow: hidden; background: trans
 .hud .hud-refresh:hover:not(:disabled) { background: var(--rail); }
 .hud .hud-refresh:disabled { opacity: .6; cursor: default; }
 .hud[data-status="loading"] .hud-refresh svg { animation: hud-spin 1s linear infinite; }
+
+/* Keep the actual compact control at its native anchor while the tip is visible. */
+.hud[data-guide] {
+  --compact-height: 64px;
+  grid-template-rows: var(--compact-height) 1fr;
+}
+.hud[data-guide][data-style="bar"] { --compact-height: 48px; }
+.hud[data-guide="above"] { grid-template-rows: 1fr var(--compact-height); }
+.hud[data-guide="above"] .hud-guide { grid-row: 1; }
+.hud[data-guide] > button { justify-self: start; margin-inline: 1px; }
+.hud[data-guide] > .hud-bar { margin-inline: 4px; }
+.hud[data-align="right"] > button { justify-self: end; }
+
+.hud-guide {
+  width: 256px;
+  height: 204px;
+  border-radius: 16px;
+  display: grid;
+  align-content: space-between;
+  padding: 9px 14px 13px;
+}
+.hud-guide header { display: flex; align-items: center; gap: 8px; }
+.hud-guide .hud-emblem { width: 21px; height: 21px; cursor: default; }
+.hud-guide strong { font-weight: 600; font-size: 14px; }
+.hud-guide button { border-radius: 8px; }
+.hud-guide button:disabled { opacity: .6; cursor: default; }
+.hud-guide header button {
+  margin: 0 -6px 0 auto;
+  width: 28px;
+  height: 28px;
+  color: var(--label);
+}
+.hud-guide dl {
+  display: grid;
+  grid-template-columns: 62px 1fr;
+  align-items: center;
+  gap: 5px 12px;
+  margin: 0;
+}
+.hud-guide dt {
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--mint) 10%, var(--paper));
+  color: var(--mint);
+  text-align: center;
+  font-size: 12px;
+  line-height: 21px;
+}
+.hud-guide dd { margin: 0; }
+.hud-guide p { color: var(--label); font-size: 12px; margin: 0; }
+.hud-guide [role="alert"] { color: var(--danger); }
+.hud-guide footer { display: flex; gap: 10px; }
+.hud-guide footer button { height: 32px; flex: 1; border: 1px solid var(--edge); }
+.hud-guide button:hover:not(:disabled) { background: var(--rail); }
+.hud-guide footer button:last-child {
+  background: var(--mint);
+  border: 0;
+  color: var(--paper);
+  font-weight: 600;
+  outline-color: var(--paper);
+  outline-offset: -4px;
+}
+.hud-guide footer button:last-child:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--mint) 84%, var(--ink));
+}
 @keyframes hud-enter { from { opacity: .55; transform: scale(.93); } }
 @keyframes hud-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) {

@@ -1,16 +1,26 @@
 //! All saved coordinates are physical desktop pixels, including negative monitor origins.
-use super::{Settings, Style};
-use tauri::{Monitor, PhysicalPosition, PhysicalSize, WebviewWindow};
+use super::{Settings, Style, View};
+use tauri::{Emitter, Monitor, PhysicalPosition, PhysicalSize, WebviewWindow};
 
 pub(super) type Point = PhysicalPosition<i32>;
 type Size = PhysicalSize<u32>;
 
-pub(super) fn logical_size(style: Style, expanded: bool) -> (f64, f64) {
-    match (style, expanded) {
-        (_, true) => (264., 212.),
-        (Style::Ball, false) => (64., 64.),
-        (Style::Bar, false) => (248., 48.),
+pub(super) fn logical_size(style: Style, view: View) -> (f64, f64) {
+    let compact = match style {
+        Style::Ball => (64., 64.),
+        Style::Bar => (248., 48.),
+    };
+    match view {
+        View::Compact => compact,
+        View::Detail => (264., 212.),
+        View::Guide => (264., 212. + compact.1),
     }
+}
+
+#[derive(Clone, serde::Serialize)]
+struct GuidePlacement {
+    above: bool,
+    right: bool,
 }
 
 struct Screen {
@@ -30,19 +40,19 @@ impl From<Monitor> for Screen {
 }
 
 impl Screen {
-    fn size_of(&self, style: Style, expanded: bool) -> Size {
-        let (w, h) = logical_size(style, expanded);
+    fn size_of(&self, style: Style, view: View) -> Size {
+        let (w, h) = logical_size(style, view);
         tauri::LogicalSize::new(w, h).to_physical(self.scale)
     }
 
     // A dragged detail card needs a new compact anchor. On the trailing edges keep that
     // edge fixed when collapsing. In the middle of a display retain the top-left.
-    fn drop_anchor(&self, settings: Settings, pos: Point, expanded: bool) -> Point {
-        if !expanded {
+    fn drop_anchor(&self, settings: Settings, pos: Point, view: View) -> Point {
+        if view == View::Compact {
             return pos;
         }
-        let detail = self.size_of(settings.style, true);
-        let compact = self.size_of(settings.style, false);
+        let detail = self.size_of(settings.style, view);
+        let compact = self.size_of(settings.style, View::Compact);
         let margin = if settings.snap {
             (18. * self.scale).round() as i32
         } else {
@@ -75,10 +85,10 @@ impl Screen {
         &self,
         settings: Settings,
         anchor: Option<Point>,
-        expanded: bool,
+        view: View,
     ) -> (Point, Point, Size) {
-        let compact = self.size_of(settings.style, false);
-        let size = self.size_of(settings.style, expanded);
+        let compact = self.size_of(settings.style, View::Compact);
+        let size = self.size_of(settings.style, view);
         let end = Point::new(
             self.origin.x + self.size.width as i32,
             self.origin.y + self.size.height as i32,
@@ -125,7 +135,7 @@ pub(super) fn apply(
     window: &WebviewWindow,
     settings: Settings,
     anchor: Option<Point>,
-    expanded: bool,
+    view: View,
 ) -> tauri::Result<Point> {
     let monitor = match anchor {
         Some(p) => window.monitor_from_point(p.x as f64, p.y as f64)?,
@@ -143,27 +153,42 @@ pub(super) fn apply(
             None,
         ),
     };
-    place(window, screen.placement(settings, anchor, expanded))
+    place(window, screen.placement(settings, anchor, view), view)
 }
 
 pub(super) fn after_drag(
     window: &WebviewWindow,
     settings: Settings,
     pos: Point,
-    expanded: bool,
+    view: View,
 ) -> tauri::Result<Point> {
     // Use the native window's monitor, even if its top-left is temporarily off screen.
     let Some(monitor) = window.current_monitor()? else {
-        return apply(window, settings, None, expanded);
+        return apply(window, settings, None, view);
     };
     let screen = Screen::from(monitor);
-    let base = screen.drop_anchor(settings, pos, expanded);
-    place(window, screen.placement(settings, Some(base), expanded))
+    let base = screen.drop_anchor(settings, pos, view);
+    place(window, screen.placement(settings, Some(base), view), view)
 }
 
-fn place(window: &WebviewWindow, (base, pos, size): (Point, Point, Size)) -> tauri::Result<Point> {
+fn place(
+    window: &WebviewWindow,
+    (base, pos, size): (Point, Point, Size),
+    view: View,
+) -> tauri::Result<Point> {
     window.set_position(pos)?;
     window.set_size(size)?;
+    if view == View::Guide {
+        // Keep the ball or bar at its normal desktop coordinates while the guide is open.
+        window.emit_to(
+            "hud",
+            "hud-guide",
+            GuidePlacement {
+                above: pos.y < base.y,
+                right: pos.x < base.x,
+            },
+        )?;
+    }
     Ok(base)
 }
 
@@ -182,12 +207,15 @@ mod tests {
     #[test]
     fn scales_snaps_and_flips_above_the_taskbar() {
         let area = screen();
-        let (base, pos, size) =
-            area.placement(Settings::default(), Some(Point::new(-115, 834)), true);
+        let (base, pos, size) = area.placement(
+            Settings::default(),
+            Some(Point::new(-115, 834)),
+            View::Detail,
+        );
         assert_eq!(size, Size::new(396, 318));
         assert_eq!(base, Point::new(-96, 844));
         assert_eq!(pos, Point::new(-396, 622));
-        let (_, restored, _) = area.placement(Settings::default(), Some(base), false);
+        let (_, restored, _) = area.placement(Settings::default(), Some(base), View::Compact);
         assert_eq!(restored, base);
     }
 
@@ -199,7 +227,7 @@ mod tests {
             ..Default::default()
         };
         let (base, pos, size) =
-            screen().placement(settings, Some(Point::new(i32::MIN, -95)), false);
+            screen().placement(settings, Some(Point::new(i32::MIN, -95)), View::Compact);
         assert_eq!(base, Point::new(-1920, -95));
         assert_eq!(pos, base);
         assert_eq!(size, Size::new(372, 72));
@@ -209,13 +237,43 @@ mod tests {
     fn moving_details_does_not_carry_over_a_previous_edge_offset() {
         let area = screen();
         let settings = Settings::default();
-        let left = area.drop_anchor(settings, Point::new(-1950, 120), true);
-        let (base, detail, _) = area.placement(settings, Some(left), true);
+        let left = area.drop_anchor(settings, Point::new(-1950, 120), View::Detail);
+        let (base, detail, _) = area.placement(settings, Some(left), View::Detail);
         assert_eq!(base, Point::new(-1920, 120));
         assert_eq!(base, detail);
-        let right = area.drop_anchor(settings, Point::new(-404, 609), true);
-        let (base, detail, _) = area.placement(settings, Some(right), true);
+        let right = area.drop_anchor(settings, Point::new(-404, 609), View::Detail);
+        let (base, detail, _) = area.placement(settings, Some(right), View::Detail);
         assert_eq!(base, Point::new(-96, 844));
         assert_eq!(detail, Point::new(-396, 622));
+    }
+
+    #[test]
+    fn guide_keeps_the_compact_anchor_at_all_four_corners() {
+        let area = screen();
+        for style in [Style::Ball, Style::Bar] {
+            let settings = Settings {
+                style,
+                ..Default::default()
+            };
+            let compact = area.size_of(style, View::Compact);
+            for x in [-1920, -1] {
+                for y in [-100, 939] {
+                    let (base, pos, size) =
+                        area.placement(settings, Some(Point::new(x, y)), View::Guide);
+                    assert_eq!(size.width, 396);
+                    assert_eq!(size.height, 318 + compact.height);
+                    assert_eq!(
+                        base.x - pos.x,
+                        if x == -1 {
+                            (size.width - compact.width) as i32
+                        } else {
+                            0
+                        }
+                    );
+                    assert_eq!(base.y - pos.y, if y == 939 { 318 } else { 0 });
+                    assert_eq!(area.placement(settings, Some(base), View::Compact).1, base);
+                }
+            }
+        }
     }
 }

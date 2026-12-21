@@ -1357,6 +1357,7 @@ fn route_command(invoke: tauri::ipc::Invoke) -> bool {
             hud::hud_drag,
             hud::hud_menu,
             hud::hud_refresh,
+            hud::hud_disable,
             hud::hud_open_main
         ],
         "main" => tauri::generate_handler![

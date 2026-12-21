@@ -25,8 +25,10 @@ const base = {
 };
 const summary = (overrides) => hudSummary({ ...base, ...overrides });
 
-test("HUD is opt-in and sends only whitelisted fields even with the dashboard eye open", () => {
-  assert.equal(DEFAULT_HUD_SETTINGS.enabled, false);
+test("HUD defaults to a private ball and never inherits the dashboard eye toggle", () => {
+  assert.deepEqual(DEFAULT_HUD_SETTINGS, {
+    enabled: true, style: "ball", opacity: 90, alwaysOnTop: true, snap: true, rememberPosition: true,
+  });
   assert.deepEqual(summary(), {
     theme: "dark", status: "ready", label: "p***@example.test", capturedAt: 100, canRefresh: true,
     windows: [

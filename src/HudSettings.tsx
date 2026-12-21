@@ -109,7 +109,7 @@ function HudControls() {
       <label className="pref">
         <span>
           关闭主窗口时显示悬浮窗
-          <small>单击查看当前账号额度，双击返回管理器。最小化时仍保留在任务栏。</small>
+          <small>关闭此选项后，点主窗口的 × 只会收起到托盘。最小化仍保留在任务栏。</small>
         </span>
         <input
           type="checkbox"

@@ -2,12 +2,20 @@
 export async function checkHud({ page, base, settings, closePanel, settled, capture, check }) {
   await page.goto(base + "/?scenario=aliases");
   await settled();
-  await page.getByRole("button", { name: "显示完整邮箱" }).click();
   await settings();
   await page.locator(".hud-settings summary").click();
   const enable = page.getByRole("checkbox", { name: "关闭主窗口时显示悬浮窗" });
+  await page.waitForFunction(() => window.__hubTest.state.published?.status === "ready");
+  check(await enable.isChecked() && !await page.locator(".hud-guide").count(),
+    "默认开启悬浮窗，主窗口中不出现使用引导");
+  await enable.uncheck();
+  await page.reload();
+  await settled();
+  await page.getByRole("button", { name: "显示完整邮箱" }).click();
+  await settings();
+  await page.locator(".hud-settings summary").click();
   check(!await enable.isChecked() && await page.evaluate(() => !window.__hubTest.state.published),
-    "首次默认关闭悬浮窗，不推送账号摘要");
+    "手动关闭后重启仍保留选择，不推送账号摘要");
   await enable.check();
   await page.waitForFunction(() => window.__hubTest.state.published?.status === "ready");
   check(await page.evaluate(() => {
@@ -114,4 +122,85 @@ export async function checkHud({ page, base, settings, closePanel, settled, capt
     const s = window.__hubTest.state;
     return !s.listCalls && !s.currentQueries && !s.savedQueries && !s.updateChecks && !s.notifications.length;
   }), "独立悬浮窗不运行看板刷新、版本检查或通知逻辑");
+
+  // The native window can offer the guide before hud_init resolves or when a
+  // previously hidden view is shown. Exercise both event timings.
+  const guide = page.locator(".hud-guide");
+  const guideFits = (above) => guide.evaluate(async (el, above) => {
+    await Promise.all(document.getAnimations().filter(a => a.effect.getTiming().iterations !== Infinity)
+      .map(a => a.finished));
+    const card = el.getBoundingClientRect();
+    const icon = document.querySelector(".hud-ball, .hud-bar").getBoundingClientRect();
+    return card.left >= 0 && card.top >= 0 && card.bottom <= innerHeight && card.right <= innerWidth &&
+      el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight &&
+      (above ? card.bottom <= icon.top && icon.left > innerWidth / 2 : icon.bottom <= card.top);
+  }, above);
+  const onlyDismissed = () => page.evaluate(() => {
+    const { hudCommands, hudSettings } = window.__hubTest.state;
+    return hudSettings.enabled && hudCommands.length === 1 && hudCommands[0][0] === "hud_expand" &&
+      hudCommands[0][1].expanded === false;
+  });
+  const guideUrl = base + "/hud.html?scenario=hud-guide";
+  const guideSize = { width: 264, height: 276 };
+  await page.setViewportSize(guideSize);
+  await page.goto(guideUrl);
+  await ball.getByText("42%").waitFor();
+  const instructions = await guide.innerText();
+  check(["单击", "双击", "拖动", "设置", "悬浮窗"].every(word => instructions.includes(word)) &&
+    await guideFits(true), "首次引导在悬浮球上方完整显示操作说明和关闭路径");
+  await capture("hud-guide");
+  await guide.getByRole("button", { name: "知道了" }).click();
+  await guide.waitFor({ state: "hidden" });
+  await page.setViewportSize({ width: 248, height: 48 });
+  await page.evaluate(() => {
+    const { emit, state } = window.__hubTest;
+    emit("hud-settings-changed", { ...state.hudSettings, style: "bar" });
+  });
+  await page.locator(".hud-bar").waitFor();
+  check(await onlyDismissed() && !await guide.count(), "知道了只收起引导，切换样式不重复提示");
+
+  await page.setViewportSize({ width: 264, height: 260 });
+  await page.goto(base + "/hud.html");
+  await ball.waitFor();
+  check(!await guide.count(), "没有首次显示事件时，重新加载悬浮窗不会自行弹出引导");
+  await page.evaluate(() => {
+    const { emit, state } = window.__hubTest;
+    emit("hud-settings-changed", { ...state.hudSettings, style: "bar" });
+    emit("hud-guide", { above: false, right: false });
+  });
+  await page.locator(".hud-bar").waitFor();
+  check(await guideFits(false), "横向悬浮条下方的引导未被窗口裁切");
+  await guide.getByRole("button", { name: "关闭引导" }).click();
+  await guide.waitFor({ state: "hidden" });
+  check(await onlyDismissed(), "引导右上角关闭只收起提示，保留悬浮窗");
+
+  await page.setViewportSize(guideSize);
+  await page.goto(guideUrl);
+  await guide.waitFor();
+  await page.keyboard.press("Escape");
+  await guide.waitFor({ state: "hidden" });
+  check(await onlyDismissed(), "Esc 收起引导且不关闭悬浮窗功能");
+
+  await page.goto(guideUrl);
+  const disable = guide.getByRole("button", { name: "关闭悬浮窗", exact: true });
+  await page.evaluate(() => { window.__hubTest.state.denySave = true; });
+  await disable.click();
+  await guide.getByRole("alert").waitFor();
+  check(await disable.isEnabled() && await guideFits(true) &&
+    await page.evaluate(() => window.__hubTest.state.hudSettings.enabled),
+    "永久关闭保存失败时保留引导，显示错误且允许重试");
+  await page.evaluate(() => { window.__hubTest.state.denySave = false; });
+  await disable.click();
+  await guide.waitFor({ state: "hidden" });
+  check(await page.evaluate(() => {
+    const { hudCommands, hudSettings } = window.__hubTest.state;
+    return !hudSettings.enabled && hudCommands.map(([command]) => command).join(",") === "hud_disable,hud_disable";
+  }), "重试成功后引导和悬浮窗一并关闭，未触发主窗口或详情");
+  await page.setViewportSize({ width: 1120, height: 760 });
+  await page.goto(base + "/?scenario=aliases");
+  await settled();
+  await settings();
+  await page.locator(".hud-settings summary").click();
+  check(!await enable.isChecked() && await page.evaluate(() => !window.__hubTest.state.published),
+    "通过引导关闭后重启管理器，设置仍为关闭且停止发送账号摘要");
 }

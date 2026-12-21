@@ -34,16 +34,22 @@ fn packaged_hud_ipc() {
                 .data_directory(profile)
                 .initialization_script(
                     r#"
-                    let sent = false;
+                    let sent = false, dismissed = false;
                     const timer = setInterval(() => {
+                      const close = document.querySelector('.hud-guide header button');
+                      if (close) {
+                        close.click();
+                        dismissed = true;
+                        return;
+                      }
                       const ball = document.querySelector('.hud-ball');
-                      if (ball?.textContent.includes('42%')) ball.click();
+                      if (ball && (!sent || dismissed)) ball.click();
                       const detail = document.querySelector('.hud-detail');
                       if (!detail) return;
                       if (!sent && detail.textContent.includes('42%')) {
                         sent = true;
                         detail.querySelector('.hud-refresh').click();
-                      } else if (sent && detail.textContent.includes('17%')) {
+                      } else if (sent && dismissed && detail.textContent.includes('17%')) {
                         clearInterval(timer);
                         detail.querySelector('.hud-refresh').click();
                       }
@@ -58,7 +64,9 @@ fn packaged_hud_ipc() {
                 let active = handle.clone();
                 handle.once_any("hud-refresh-requested", move |_| active.exit(0));
                 // Exercise the real monitor, scale factor and native size without showing it.
-                if !matches!(window.is_visible(), Ok(false)) || resize(&window, true).is_err() {
+                if !matches!(window.is_visible(), Ok(false))
+                    || resize(&window, View::Guide).is_err()
+                {
                     handle.exit(2);
                     return;
                 }
