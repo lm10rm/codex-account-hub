@@ -3,6 +3,7 @@ import { useLoginFlow, loginOptions } from "./LoginFlow";
 import { useOrganizer } from "./useOrganizer";
 import { useSubscriptions } from "./useSubscriptions";
 import { useUpdates } from "./useUpdates";
+import { useHudBridge } from "./useHudBridge";
 import { UpdateDialog } from "./Updates";
 import { Settings, Trends, GroupPanel } from "./Panels";
 import type { Order } from "./organize";
@@ -658,9 +659,9 @@ export default function App() {
   );
 
   const refresh = useCallback(
-    async (afterOperation = false, targets?: string[]): Promise<void> => {
+    async (afterOperation = false, targets?: string[] | "current"): Promise<void> => {
       if (fullRefreshInFlight.current || vaultRefreshInFlight.current) {
-        if (afterOperation) {
+        if (afterOperation && targets !== "current") {
           const pending = pendingOperationRefresh.current;
           pendingOperationRefresh.current = !targets || pending === null ? null : [...new Set([...(pending ?? []), ...targets])];
         }
@@ -716,7 +717,10 @@ export default function App() {
           setState("error");
           return;
         }
-        const selected = (id: string) => !paused.current.has(id) && (!targets || targets.includes(id))
+        // Resolve the active ID after reading the local login. A HUD refresh
+        // must never query the old account if Codex switched externally.
+        const selected = (id: string) => !paused.current.has(id)
+          && (targets === "current" ? id === listing.currentAccountId : !targets || targets.includes(id))
           && !accounts.some((a) => a.id === id && a.vaultIssue);
         const active = listing.currentAccountId;
         if (!active || !selected(active)) setState("idle");
@@ -1218,6 +1222,16 @@ export default function App() {
       ? currentSnapshot
       : null;
   const summary = traySummary(currentSnapshot, !live, now);
+  const refreshFromHud = useCallback(() => void refresh(false, "current"), [refresh]);
+  useHudBridge({
+    theme, now, currentId: currentAccountId, active: activeAccount, snapshot: currentSnapshot,
+    switching: switchingAccount !== null,
+    loading: state === "loading",
+    error: state === "error" || !!activeUsage?.error,
+    cached: !live,
+    unavailable: readOnly || !!activeAccount?.vaultIssue || !!activeUsage?.error?.reauthRequired,
+    busy: operationBusy || refreshingVault,
+  }, refreshFromHud);
   useEffect(() => {
     void invoke("update_tray_current_account", { label: currentName, quota: summary }).catch(() => undefined);
   }, [currentName, summary]);
