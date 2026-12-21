@@ -6,6 +6,7 @@ mod child_process;
 mod codex_desktop;
 mod compatibility;
 mod diagnostics;
+mod hud;
 mod identity;
 mod json_import;
 mod login;
@@ -73,7 +74,7 @@ fn login_phase(
     phase: &'static str,
 ) -> Result<(), String> {
     let progress = session.phase(phase)?;
-    app.emit("login-progress", progress)
+    app.emit_to("main", "login-progress", progress)
         .map_err(|_| "无法更新登录界面，请重试".into())
 }
 
@@ -124,6 +125,7 @@ impl Drop for QueryGuard<'_> {
 
 struct TrayState {
     current_account: tauri::menu::MenuItem<tauri::Wry>,
+    hud: tauri::menu::MenuItem<tauri::Wry>,
     tray: tauri::tray::TrayIcon<tauri::Wry>,
     exiting: AtomicBool,
 }
@@ -1174,6 +1176,7 @@ fn finish_query(
 }
 
 fn show_main_window(app: &tauri::AppHandle) {
+    hud::hide(app);
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
         let _ = window.show();
@@ -1200,6 +1203,13 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
         None::<&str>,
     )?;
     let refresh_item = MenuItem::with_id(app, "tray-refresh", "刷新全部账号", true, None::<&str>)?;
+    let hud = MenuItem::with_id(
+        app,
+        "tray-hud",
+        "显示悬浮窗",
+        app.state::<hud::State>().enabled(),
+        None::<&str>,
+    )?;
     let separator = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, "tray-quit", "退出", true, None::<&str>)?;
     let menu = Menu::with_items(
@@ -1208,6 +1218,7 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
             &open_item,
             &current_account,
             &refresh_item,
+            &hud,
             &separator,
             &quit_item,
         ],
@@ -1225,7 +1236,7 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id.as_ref() {
             "tray-open" => show_main_window(app),
             "tray-refresh" => {
-                let _ = app.emit("tray-refresh-requested", ());
+                let _ = app.emit_to("main", "tray-refresh-requested", ());
             }
             "tray-quit" => {
                 app.state::<TrayState>()
@@ -1239,7 +1250,7 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
                     app.exit(0);
                 });
             }
-            _ => {}
+            id => hud::on_menu(app, id),
         })
         .on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click {
@@ -1255,6 +1266,7 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
 
     app.manage(TrayState {
         current_account,
+        hud,
         tray,
         exiting: AtomicBool::new(false),
     });
@@ -1268,7 +1280,7 @@ fn start_background_clock(app: &tauri::AppHandle) {
         clock.tick().await;
         loop {
             clock.tick().await;
-            if app.emit("background-refresh-clock", ()).is_err() {
+            if app.emit_to("main", "background-refresh-clock", ()).is_err() {
                 break;
             }
         }
@@ -1297,6 +1309,7 @@ pub fn run() {
             let _ = login_browser::cleanup(&data_dir);
             app.manage(UsageCache::load(&data_dir));
             app.manage(subscription::Subscriptions::load(&data_dir));
+            app.manage(hud::State::load(&data_dir));
             setup_tray(app)?;
             start_background_clock(app.handle());
             Ok(())
@@ -1316,15 +1329,41 @@ pub fn run() {
             {
                 json_import::dropped(window.app_handle(), paths);
             }
-            if window.label() == "main"
+            if matches!(window.label(), "main" | "hud")
                 && let tauri::WindowEvent::CloseRequested { api, .. } = event
                 && !window.state::<TrayState>().exiting.load(Ordering::SeqCst)
             {
                 api.prevent_close();
-                let _ = window.hide();
+                if window.label() == "main" {
+                    if window.hide().is_ok() {
+                        hud::show(window.app_handle());
+                    }
+                } else {
+                    hud::hide(window.app_handle());
+                }
             }
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(route_command)
+        .run(tauri::generate_context!())
+        .expect("error while running Codex Account Hub");
+}
+
+// Capabilities cover plugin permissions. App commands require their own per-webview boundary.
+fn route_command(invoke: tauri::ipc::Invoke) -> bool {
+    let handler: fn(tauri::ipc::Invoke) -> bool = match invoke.message.webview().label() {
+        "hud" => tauri::generate_handler![
+            hud::hud_init,
+            hud::hud_expand,
+            hud::hud_drag,
+            hud::hud_menu,
+            hud::hud_refresh,
+            hud::hud_open_main
+        ],
+        "main" => tauri::generate_handler![
+            hud::get_hud_settings,
+            hud::set_hud_settings,
+            hud::reset_hud_position,
+            hud::publish_hud,
             discover_runtime,
             recovery_status,
             retry_recovery,
@@ -1359,9 +1398,10 @@ pub fn run() {
             rename_saved_account,
             delete_saved_account,
             switch_saved_account
-        ])
-        .run(tauri::generate_context!())
-        .expect("error while running Codex Account Hub");
+        ],
+        _ => return false,
+    };
+    handler(invoke)
 }
 
 #[cfg(test)]

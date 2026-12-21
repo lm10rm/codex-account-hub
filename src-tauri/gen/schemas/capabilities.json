@@ -1,1 +1,1 @@
-{"default":{"identifier":"default","description":"Default capability for the main window","local":true,"windows":["main"],"permissions":["core:default"]}}
+{"default":{"identifier":"default","description":"Default capability for the main window","local":true,"windows":["main"],"permissions":["core:default"]},"hud":{"identifier":"hud","description":"Only the main window can access account operations. The HUD listens to local UI updates.","local":true,"windows":["hud"],"permissions":["core:event:allow-listen","core:event:allow-unlisten"]}}
