@@ -2,6 +2,8 @@ import { AddAccount } from "./AddAccount";
 import { useLoginFlow, loginOptions } from "./LoginFlow";
 import { useOrganizer } from "./useOrganizer";
 import { useSubscriptions } from "./useSubscriptions";
+import { useUpdates } from "./useUpdates";
+import { UpdateDialog } from "./Updates";
 import { Settings, Trends, GroupPanel } from "./Panels";
 import type { Order } from "./organize";
 import { Icon } from "./Icon";
@@ -1239,6 +1241,12 @@ export default function App() {
   const issue = (a: SavedAccount) => a.identityPending || !!a.vaultIssue || !!savedUsage[a.id]?.error;
   const matches = org.rows.filter((a) => filter === "all" || (filter === "low" ? low(a) : issue(a)));
   const refreshing = state === "loading" || refreshingVault;
+  const updates = useUpdates(
+    operationBusy || refreshing,
+    !panel && !dialog && !restartDialog && !showDiagnostics && !loginDialog &&
+      !openMenu && !recoveryReport?.needsAttention && !restartNeeded,
+    panel === "settings",
+  );
 
   const pickGroup = (name: string) => {
     clearFilters();
@@ -1292,9 +1300,11 @@ export default function App() {
             <Icon name="pulse" />
             运行诊断
           </button>
-          <button className="nav-item" onClick={() => setPanel("settings")}>
+          <button className="nav-item" onClick={() => setPanel("settings")}
+            title={updates.badge ? "发现新版本 v" + updates.available : undefined}>
             <Icon name="settings" />
             设置
+            {updates.badge && <span className="update-dot" aria-hidden="true" />}
           </button>
           <div className="rail-meta">
             <Icon name="shield" size={15} />
@@ -1354,6 +1364,18 @@ export default function App() {
           </div>
         </header>
 
+        {updates.auto === null && (
+          <section className="notice-bar update-choice">
+            <p><strong>要自动检查新版本吗？</strong>每天向 GitHub 检查一次，确认后才会下载。</p>
+            <button onClick={() => updates.choose(false)}>仅手动检查</button>
+            <button onClick={() => updates.choose(true)}>开启自动检查</button>
+          </section>
+        )}
+        {updates.storageError && (
+          <section role="alert" className="notice-bar error">
+            <p>更新偏好未能保存，重启后请重新确认。</p>
+          </section>
+        )}
         {(access?.reason || runtimeError) && (
           <section role="alert" className="notice-bar error">
             <span>!</span>
@@ -1772,7 +1794,7 @@ export default function App() {
       </div>
       {panel === "settings" && (
         <Settings
-          setUpdating={setUpdating}
+          updates={updates}
           org={org}
           theme={theme}
           setTheme={chooseTheme}
@@ -1798,6 +1820,10 @@ export default function App() {
         <GroupPanel org={org} account={panel === "manage" ? null : panel} close={closePanel} />
       )}
       {showDiagnostics && <Diagnostics live={live} onClose={() => setShowDiagnostics(false)} />}
+      {updates.dialog && (
+        <UpdateDialog offer={updates.dialog} reminders={!!updates.auto && !updates.skipped}
+          close={updates.close} setUpdating={setUpdating} />
+      )}
       {dialog && (
         <ConfirmDialog
           identity={identityHint(dialog.account, savedAccounts, savedUsage[dialog.account.id])}

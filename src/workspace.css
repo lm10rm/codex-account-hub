@@ -117,6 +117,13 @@ button:disabled {
   margin-top: auto;
   padding-top: 28px;
 }
+.update-dot {
+  margin-left: auto;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #ff7169;
+}
 .rail-meta {
   color: #b2c6c5;
   border-top: 1px solid #ffffff17;
@@ -849,16 +856,76 @@ dialog.hub-panel {
 .hub-panel h2 {
   margin: 0;
 }
-.update-dialog .update-notes {
+.notice-bar.update-choice {
+  background: var(--surface);
+  color: var(--text-secondary);
+  border-color: var(--border);
+  line-height: 1.6;
+}
+.update-choice strong {
+  color: var(--text);
+  display: block;
+  font-size: 13px;
+}
+.update-choice button {
+  padding: 6px 11px;
+  color: var(--text-secondary);
+  border-radius: 7px;
+}
+.update-choice button:last-child {
+  color: white;
+  background: var(--accent);
+  border-color: var(--accent);
+}
+:root[data-theme="dark"] .update-choice button:last-child {
+  color: #061510;
+}
+.update-title {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.update-title > span {
+  display: grid;
+  place-items: center;
+  border-radius: 12px;
+  width: 44px;
+  height: 44px;
+  color: var(--accent);
   background: var(--accent-soft);
+}
+.update-title small {
+  display: block;
+  color: var(--muted);
+  margin-top: 4px;
+  font-size: 12px;
+}
+.update-dialog .update-notes {
+  background: var(--surface-soft);
+  border: 1px solid var(--border);
   border-radius: 10px;
-  padding: 12px 16px;
+  padding: 14px 16px;
+  margin: 20px 0 14px;
   max-height: 32vh;
   overflow: auto;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   font-size: 13px;
   line-height: 1.75;
+}
+.update-notes strong {
+  display: block;
+  margin-bottom: 5px;
+  color: var(--accent);
+}
+.update-dialog .skip-update {
+  margin-right: auto;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.update-dialog .skip-update:hover,
+.pref small.update-available {
+  color: var(--accent);
 }
 .update-progress {
   display: grid;

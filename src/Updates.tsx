@@ -2,8 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { version } from "../package.json";
 import { Icon } from "./Icon";
+import type { Offer, UpdateControls } from "./useUpdates";
 
-type Offer = { version: string; notes: string };
 type Progress =
   | { phase: "downloading"; received: number; total: number | null }
   | { phase: "connecting" | "verifying" | "waiting" | "installing" };
@@ -33,13 +33,15 @@ function DownloadStatus({ status }: { status: Progress }) {
   );
 }
 
-function UpdateDialog({
+export function UpdateDialog({
   offer,
+  reminders,
   close,
   setUpdating,
 }: {
   offer: Offer;
-  close: () => void;
+  reminders: boolean;
+  close: (skip?: boolean) => void;
   setUpdating: (busy: boolean) => void;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
@@ -91,9 +93,20 @@ function UpdateDialog({
       }}
     >
       <header>
-        <h2 id="update-title">发现新版本 v{offer.version}</h2>
+        <div className="update-title">
+          <span><Icon name="arrow" size={20} /></span>
+          <div>
+            <h2 id="update-title">发现新版本 v{offer.version}</h2>
+            <small>Codex Account Hub · 当前版本 v{version}</small>
+          </div>
+        </div>
+        {!status && (
+          <button className="icon-button" aria-label="关闭" onClick={() => close()}>
+            <Icon name="close" />
+          </button>
+        )}
       </header>
-      {offer.notes && <div className="update-notes">{offer.notes}</div>}
+      {offer.notes && <div className="update-notes"><strong>本次更新</strong>{offer.notes}</div>}
       {status ? (
         <DownloadStatus status={status} />
       ) : (
@@ -107,8 +120,13 @@ function UpdateDialog({
       <div className="dialog-actions">
         {!status && (
           <>
-            <button className="button ghost" onClick={close}>
-              稍后
+            {reminders && (
+              <button className="text-action skip-update" onClick={() => close(true)}>
+                跳过此版本
+              </button>
+            )}
+            <button className="button ghost" onClick={() => close()}>
+              {reminders ? "稍后提醒" : "暂不更新"}
             </button>
             <button className="button primary" onClick={install}>
               {failure ? "重试更新" : "立即更新"}
@@ -125,34 +143,34 @@ function UpdateDialog({
   );
 }
 
-export function Updates({ setUpdating }: { setUpdating: (busy: boolean) => void }) {
-  const [checking, setChecking] = useState(false);
-  const [message, setMessage] = useState("");
-  const [offer, setOffer] = useState<Offer | null>(null);
-  const check = async () => {
-    setChecking(true);
-    setMessage("");
-    try {
-      const latest = await invoke<Offer | null>("check_update");
-      if (latest) setOffer(latest);
-      else setMessage("已是最新稳定版本。");
-    } catch (error) {
-      setMessage(typeof error === "string" ? error : "无法检查更新，请稍后重试。");
-    } finally {
-      setChecking(false);
-    }
-  };
+export function Updates({ updates }: { updates: UpdateControls }) {
+  const { auto, choose, message, setMessage, available, storageError } = updates;
+  const checking = updates.checking === "manual";
   return (
     <>
+      <label className="pref">
+        <span>
+          自动检查更新
+          <small>每天向 GitHub 检查一次新版本。仅在你确认后下载。</small>
+        </span>
+        <input type="checkbox" aria-label="自动检查更新" checked={auto === true}
+          onChange={(event) => choose(event.target.checked)} />
+      </label>
       <div className="pref">
         <span>
           Codex Account Hub · v{version}
-          <small>手动检查稳定版，确认后才会下载并安装。</small>
+          {available && <small className="update-available">新版本 v{available} {updates.skipped ? "已跳过" : "可用"}</small>}
         </span>
-        <button className="button" disabled={checking} onClick={check}>
-          {checking ? "检查中…" : "检查更新"}
-        </button>
+        <div className="choices">
+          {available && (
+            <button className="button secondary" disabled={checking} onClick={updates.details}>查看详情</button>
+          )}
+          <button className="button" disabled={checking} onClick={updates.manual}>
+            {checking ? "检查中…" : "检查更新"}
+          </button>
+        </div>
       </div>
+      {storageError && <p role="alert">更新偏好未能保存，重启后请重新确认。</p>}
       {message && <p role="status">{message}</p>}
       <button
         className="text-action scheduler"
@@ -162,7 +180,6 @@ export function Updates({ setUpdating }: { setUpdating: (busy: boolean) => void 
       >
         前往 GitHub 发布页 <Icon name="arrow" size={14} />
       </button>
-      {offer && <UpdateDialog offer={offer} close={() => setOffer(null)} setUpdating={setUpdating} />}
     </>
   );
 }

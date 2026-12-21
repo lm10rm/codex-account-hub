@@ -11,7 +11,8 @@ const fixtures = `
 const a = 'aaaaaaaaaaaaaaaaaaaaaaaa', b = 'bbbbbbbbbbbbbbbbbbbbbbbb';
 const scenario = new URLSearchParams(location.search).get('scenario');
 const originalNow = Date.now;
-let offset = 0;
+// Keep the simulated update clock stable across reloads without affecting other scenarios.
+let offset = scenario === 'updates' ? Number(sessionStorage.getItem('update-clock')) : 0;
 Date.now = () => originalNow() + offset;
 export const state = { notifications: [], currentBackground:false, savedBackground:false, level:70, allowed:true, active: scenario === 'recovery' ? null : a, failure: scenario === 'auth-error' ? 'authentication_required' : scenario === 'stale' ? 'network' : scenario === 'recovery' ? 'local_io' : null, listeners: new Map(), mismatch: false, currentQueries: 0, savedQueries: 0, listCalls: 0, pendingLogin: null, renewed: false, switchCalls: 0, restartCalls: 0, recoveryCalls: 0 };
 state.pausedIds = scenario === 'paused' ? [b] : undefined;
@@ -28,7 +29,7 @@ state.copies = [];
 state.diagnosticReads = 0;
 state.updateChecks = 0;
 state.updateInstalls = [];
-state.offer = { version: "1.4.1", notes: "优化下载进度显示，改进网络异常提示。" };
+state.offer = { version: "1.4.3", notes: "优化下载进度显示，改进网络异常提示。" };
 export function progress(requestId, phase) {
   for (const callback of state.listeners.get('login-progress') || []) callback({ payload: { requestId, phase } });
 }
@@ -73,7 +74,10 @@ export function snapshot(id, old = false) {
   }
   return result;
 }
-window.__hubTest = { a, b, state, progress, advance: ms => offset += ms, emit: event => { for (const callback of state.listeners.get(event) || []) callback({}); } };
+window.__hubTest = { a, b, state, progress, advance: ms => {
+  offset += ms;
+  if (scenario === 'updates') sessionStorage.setItem('update-clock', String(offset));
+}, emit: event => { for (const callback of state.listeners.get(event) || []) callback({}); } };
 `;
 const core = `
 import { state, accounts, snapshot, login } from 'virtual:hub-fixtures';
@@ -267,6 +271,10 @@ export async function invoke(command, args = {}) {
     case 'notify_quota': state.notifications.push(args.kind); return;
     case 'check_update':
       state.updateChecks++;
+      if (state.deferUpdate) {
+        state.deferUpdate = false;
+        await new Promise(resolve => { state.finishUpdateCheck = resolve; });
+      }
       if (state.updateError) throw state.updateError;
       return state.offer;
     case 'install_update':
@@ -374,6 +382,7 @@ try {
   await page.evaluate(() => {
     localStorage.setItem("codex-account-hub-theme", "dark");
     localStorage.setItem("hub-layout", "detail");
+    localStorage.setItem("hub-update-auto", "off");
   });
   await page.reload();
   await settled();
@@ -401,17 +410,20 @@ try {
       .inputValue()) === "10",
     "首次默认 10 分钟刷新",
   );
-  check(await page.evaluate(() => !window.__hubTest.state.updateChecks), "打开设置不会自动联网检查更新");
+  const autoUpdate = page.getByRole("checkbox", { name: "自动检查更新" });
+  check(!await autoUpdate.isChecked() && await page.evaluate(() => !window.__hubTest.state.updateChecks),
+    "关闭自动检查后打开设置不请求更新");
   const checkUpdate = page.getByRole("button", { name: "检查更新" });
+  const updateDialog = page.getByRole("dialog", { name: "发现新版本 v1.4.3" });
   await checkUpdate.click();
-  await page.getByRole("dialog", { name: "发现新版本 v1.4.1" }).waitFor();
+  await updateDialog.waitFor();
   await page.getByText("优化下载进度显示，改进网络异常提示。").waitFor();
   await capture("update-offer");
   check(await page.evaluate(() => {
     const { updateChecks, opened, updateInstalls } = window.__hubTest.state;
     return updateChecks === 1 && !opened && updateInstalls.length === 0;
   }), "检查更新显示更新说明，确认前不下载、不跳转");
-  await page.getByRole("button", { name: "稍后" }).click();
+  await page.getByRole("button", { name: "暂不更新" }).click();
   await checkUpdate.click();
   await page.getByRole("button", { name: "立即更新" }).click();
   await page.getByText("正在下载 75%").waitFor();
@@ -435,7 +447,7 @@ try {
   await page.getByText("正在验证更新包签名…").waitFor();
   await page.evaluate(() => window.__hubTest.state.rejectUpdate("签名不符，已停止更新。"));
   await page.getByText("签名不符，已停止更新。").waitFor();
-  check(await page.evaluate(() => window.__hubTest.state.updateInstalls.join(",") === "1.4.1,1.4.1"),
+  check(await page.evaluate(() => window.__hubTest.state.updateInstalls.join(",") === "1.4.3,1.4.3"),
     "未知大小、取消、重试和验签失败均可恢复，安装只传已确认的版本");
   await page.getByRole("button", { name: "重试更新" }).click();
   await page.getByText("正在下载 75%").waitFor();
@@ -446,7 +458,7 @@ try {
   check(!await page.getByRole("button", { name: "取消下载" }).count(), "进入安装阶段后隐藏取消按钮");
   await page.evaluate(() => window.__hubTest.state.rejectUpdate("无法启动安装程序。"));
   await page.getByText("无法启动安装程序。").waitFor();
-  await page.getByRole("button", { name: "稍后" }).click();
+  await page.getByRole("button", { name: "暂不更新" }).click();
   await page.evaluate(() => { window.__hubTest.state.offer = null; });
   await checkUpdate.click();
   await page.getByText("已是最新稳定版本。").waitFor();
@@ -1609,6 +1621,155 @@ try {
   await settled(4);
   check(await page.evaluate(() => document.documentElement.dataset.theme === "light" &&
     localStorage.getItem("codex-account-hub-theme-choice") === "light"), "设置中主动选择日间模式后跨启动保留");
+
+  const hour = 60 * 60_000;
+  const tickUpdates = async (ms) => {
+    await page.evaluate((ms) => {
+      window.__hubTest.advance(ms);
+      window.__hubTest.emit("background-refresh-clock");
+    }, ms);
+    // Let React apply any effects before testing that no dialog was opened.
+    await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+  };
+  const checks = () => page.evaluate(() => window.__hubTest.state.updateChecks);
+  const freshInstall = async () => {
+    await page.evaluate(() => localStorage.clear());
+    await page.reload();
+    await settled();
+  };
+  const holdCheck = async (ms) => {
+    await page.evaluate(() => { window.__hubTest.state.deferUpdate = true; });
+    await tickUpdates(ms);
+    await page.waitForFunction(() => !!window.__hubTest.state.finishUpdateCheck);
+  };
+  const enableChecks = page.getByRole("button", { name: "开启自动检查", exact: true });
+  await page.evaluate(() => {
+    localStorage.clear();
+    localStorage.setItem("codex-account-hub-auto-refresh", "0");
+  });
+  await page.goto(`${base}/?scenario=updates`);
+  await settled();
+  await tickUpdates(10_000);
+  check(await enableChecks.isVisible() && await checks() === 0, "旧版升级先询问，做出选择前不访问更新服务");
+  await capture("update-consent");
+  await page.getByRole("button", { name: "仅手动检查", exact: true }).click();
+  await page.reload();
+  await settled();
+  await tickUpdates(25 * hour);
+  check(!await enableChecks.count() && await checks() === 0, "仅手动检查跨重启保留，不重复询问或定时检查");
+  await page.evaluate(() => localStorage.removeItem("hub-update-auto"));
+  await page.reload();
+  await settled();
+  await tickUpdates(10_000);
+  await enableChecks.click();
+  await updateDialog.waitFor();
+  check(await checks() === 1, "旧用户明确开启后开始自动检查");
+  await updateDialog.getByRole("button", { name: "稍后提醒" }).click();
+  await tickUpdates(23 * hour);
+  await settled();
+  check(await checks() === 1 && !await updateDialog.count(), "稍后提醒会推迟本版通知");
+  await tickUpdates(2 * hour);
+  await updateDialog.waitFor();
+  check(await checks() === 2, "稍后提醒到期可重新提示同一版本");
+
+  // Start with a clean profile. Finish an in-flight automatic check during a switch prompt.
+  await freshInstall();
+  check(!await enableChecks.count() && await checks() === 0, "新安装启动时不立即检查更新");
+  await holdCheck(10_000);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await row("测试账号 B").getByRole("button", { name: "切换并重启" }).click();
+  await page.evaluate(() => window.__hubTest.state.finishUpdateCheck());
+  await page.locator(".update-dot").waitFor({ state: "attached" });
+  check(await hint.isVisible() && !await updateDialog.count() && await checks() === 1,
+    "重复触发仅检查一次，新版提示不会覆盖切换确认");
+  await page.keyboard.press("Escape");
+  await updateDialog.waitFor();
+  check((await updateDialog.innerText()).includes("优化下载进度显示") &&
+    await page.evaluate(() => !window.__hubTest.state.updateInstalls.length && !window.__hubTest.state.switchCalls),
+    "返回空闲看板自动展示更新说明，确认前没有下载或切换");
+  await capture("update-automatic");
+  await page.keyboard.press("Escape");
+  await updateDialog.waitFor({ state: "hidden" });
+  await tickUpdates(23 * hour);
+  await settled();
+  check(await checks() === 1 && !await updateDialog.count() && await page.locator(".update-dot").isVisible(),
+    "Esc 稍后提醒保留红点，24 小时内不重复检查或弹窗");
+  await settings();
+  check(await autoUpdate.isChecked(), "新安装默认开启自动检查更新");
+  await capture("update-settings");
+  await page.getByRole("button", { name: "查看详情", exact: true }).click();
+  await updateDialog.getByRole("button", { name: "跳过此版本" }).click();
+  await checkUpdate.click();
+  await updateDialog.waitFor();
+  check(await checks() >= 2, "主动检查仍可查看刚刚跳过的版本");
+  await updateDialog.getByRole("button", { name: "暂不更新" }).click();
+  await closePanel();
+  await page.reload();
+  await settled();
+  await tickUpdates(10_000);
+  check(await checks() === 0 && !await updateDialog.count(), "重启后沿用上次检查时间");
+  await tickUpdates(25 * hour);
+  await settled();
+  check(await checks() === 1 && !await updateDialog.count(), "一天后检查，跳过的版本不再自动弹窗");
+  await page.evaluate(() => {
+    window.__hubTest.state.offer.version = "1.4.4";
+    Object.defineProperty(document, "hasFocus", { value: () => false, configurable: true });
+    window.dispatchEvent(new Event("blur"));
+  });
+  await tickUpdates(25 * hour);
+  await settled();
+  const nextUpdate = page.getByRole("dialog", { name: "发现新版本 v1.4.4" });
+  check(await checks() === 2 && !await nextUpdate.count(), "窗口失焦后后台检查不弹窗");
+  await page.evaluate(() => {
+    delete document.hasFocus;
+    window.dispatchEvent(new Event("focus"));
+  });
+  await nextUpdate.waitFor();
+  check(await checks() === 2, "回到前台可提醒下一个版本，不重复请求");
+  await tickUpdates(25 * hour);
+  check(await checks() === 2, "弹窗打开期间不替换用户准备安装的版本");
+
+  await freshInstall();
+  await page.evaluate(() => { window.__hubTest.state.updateError = "模拟更新服务不可用"; });
+  await tickUpdates(10_000);
+  await settings();
+  check(await checks() === 1 && !await updateDialog.count() && !await page.getByText("模拟更新服务不可用").count(),
+    "自动检查失败不弹窗，也不在设置里显示后台错误");
+  await closePanel();
+  await tickUpdates(55 * 60_000);
+  await settled();
+  check(await checks() === 1, "自动检查失败后一小时内不反复请求");
+  await page.evaluate(() => { window.__hubTest.state.updateError = null; });
+  await holdCheck(6 * 60_000);
+  await settings();
+  await checkUpdate.click();
+  await page.evaluate(() => window.__hubTest.state.finishUpdateCheck());
+  await updateDialog.waitFor();
+  check(await checks() === 2, "一小时后自动重试，手动检查合并到正在进行的同一请求");
+  await updateDialog.getByRole("button", { name: "关闭", exact: true }).click();
+  await closePanel();
+
+  await freshInstall();
+  await holdCheck(10_000);
+  await settings();
+  await checkUpdate.click();
+  await closePanel();
+  await page.evaluate(() => window.__hubTest.state.finishUpdateCheck());
+  await page.locator(".update-dot").waitFor();
+  await tickUpdates(10_000);
+  await page.waitForTimeout(750);
+  check(await checks() === 1 && !await updateDialog.count(), "手动检查中关闭设置，只显示红点，不重发请求或弹窗");
+
+  await freshInstall();
+  await holdCheck(10_000);
+  await settings();
+  await autoUpdate.uncheck();
+  await closePanel();
+  await page.evaluate(() => window.__hubTest.state.finishUpdateCheck());
+  await tickUpdates(25 * hour);
+  await settled();
+  check(await checks() === 1 && !await updateDialog.count(),
+    "检查中关闭自动检查，迟到的结果不打断用户，次日不再自动检查");
   assert.deepEqual(errors, [], "浏览器没有未捕获异常");
 } finally {
   await browser?.close();

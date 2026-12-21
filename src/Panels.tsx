@@ -5,6 +5,7 @@ import type { SavedAccount } from "./types";
 import type { AutoRefreshMinutes } from "./dashboard-state";
 import { Icon } from "./Icon";
 import { Updates } from "./Updates";
+import type { UpdateControls } from "./useUpdates";
 import { LoginSettings } from "./LoginFlow";
 
 type Close = { close: () => void };
@@ -92,7 +93,7 @@ export function GroupPanel({ org, close, account }: { org: Organizer; account: S
 }
 
 export function Settings({
-  setUpdating,
+  updates,
   org,
   theme,
   setTheme,
@@ -104,7 +105,7 @@ export function Settings({
   setAlerts,
   close,
 }: {
-  setUpdating: (busy: boolean) => void;
+  updates: UpdateControls;
   org: Organizer;
   theme: "light" | "dark";
   setTheme: (v: "light" | "dark") => void;
@@ -175,7 +176,7 @@ export function Settings({
         )}
       </div>
       <LoginSettings />
-      <Updates setUpdating={setUpdating} />
+      <Updates updates={updates} />
       {org.writeError && <p role="alert">本地存储不可写，本次设置或历史变更可能未保存。</p>}
     </Panel>
   );
