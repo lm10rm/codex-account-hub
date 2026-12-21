@@ -127,7 +127,7 @@ NSIS 使用当前用户安装模式，不需要管理员权限。
 
 v1.4.0 起使用 [Tauri Updater](https://v2.tauri.app/plugin/updater/) 和 GitHub Releases。应用内更新签名独立于 Windows Authenticode。必须先完成可选的 Windows 签名，再对最终安装包生成更新签名。
 
-1. 在 `docs/releases/vX.Y.Z.md` 中写本版更新说明，应用会以纯文本展示。缺省时显示版本和平台。修改 GitHub 草稿正文不会自动修改更新清单。
+1. 在 `docs/releases/vX.Y.Z.md` 中写本版更新说明。更新弹窗支持 Markdown 段落、列表、加粗和代码等排版，链接和图片只显示文字。v1.4.2 及更早的客户端仍按纯文本显示，建议首段用一句话概括变化。缺省时显示版本和平台。修改 GitHub 草稿正文不会自动修改更新清单。
 2. 首次使用 CI 前，在 GitHub Actions 的仓库 Secrets 配置 `TAURI_SIGNING_PRIVATE_KEY`，其内容须为与 `src-tauri/tauri.conf.json` 中公钥匹配的 Tauri 私钥。如有签名密码，同时设置 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。只有推送版本标签的签名步骤会使用它们。请限制标签推送权限，妥善保留独立的加密备份。丢失私钥后原有客户端无法信任新密钥。
 3. 推送与项目版本完全相符的 `vX.Y.Z` 标签。CI 在只读构建任务中签名并通过本机回环服务测试下载、验签和篡改拦截，随后由独立写入任务生成未发布的草稿。缺少密钥或验签失败会中止发布。
 4. 人工核对安装包、`.exe.sha256`、`.exe.sig` 和 `latest.json` 四份附件后，将草稿发布为最新正式版。不要单独替换或重命名任何附件。版本清单地址为 `https://github.com/lm10rm/codex-account-hub/releases/latest/download/latest.json`。

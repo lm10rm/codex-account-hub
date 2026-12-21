@@ -7,6 +7,13 @@ import { build } from "vite";
 // Browser integration tests use a virtual IPC adapter; no Tauri process or real account is accessed.
 const require = createRequire(import.meta.url);
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
+const releaseNotes = [
+  "新增自动检查更新。升级后可选择是否开启，也可以随时在设置中更改。",
+  "",
+  "- 开启后，管理器每天向 `GitHub` 检查一次新版本。提醒只在看板位于前台且空闲时弹出。",
+  "- 可以稍后提醒或跳过此版本。手动检查更新仍可查看跳过的版本。",
+  "- 只有点击「**立即更新**」才会下载安装包。",
+].join("\r\n");
 const fixtures = `
 const a = 'aaaaaaaaaaaaaaaaaaaaaaaa', b = 'bbbbbbbbbbbbbbbbbbbbbbbb';
 const scenario = new URLSearchParams(location.search).get('scenario');
@@ -29,7 +36,7 @@ state.copies = [];
 state.diagnosticReads = 0;
 state.updateChecks = 0;
 state.updateInstalls = [];
-state.offer = { version: "1.4.3", notes: "优化下载进度显示，改进网络异常提示。" };
+state.offer = { version: "1.4.3", notes: ${JSON.stringify(releaseNotes)} };
 export function progress(requestId, phase) {
   for (const callback of state.listeners.get('login-progress') || []) callback({ payload: { requestId, phase } });
 }
@@ -415,10 +422,28 @@ try {
     "关闭自动检查后打开设置不请求更新");
   const checkUpdate = page.getByRole("button", { name: "检查更新" });
   const updateDialog = page.getByRole("dialog", { name: "发现新版本 v1.4.3" });
+  const checkReleaseNotes = async (source) => {
+    const notes = updateDialog.locator(".update-notes");
+    const items = notes.locator("ul > li");
+    check(await notes.locator("p").filter({ hasText: "新增自动检查更新" }).isVisible() &&
+      await items.count() === 3 && await items.first().locator("code").innerText() === "GitHub" &&
+      await items.last().locator("strong").innerText() === "立即更新" &&
+      await items.last().textContent() === "只有点击「立即更新」才会下载安装包。",
+      source + "将更新说明渲染成段落、列表和行内样式，隐藏 Markdown 标记");
+  };
   await checkUpdate.click();
   await updateDialog.waitFor();
-  await page.getByText("优化下载进度显示，改进网络异常提示。").waitFor();
+  await checkReleaseNotes("手动检查");
   await capture("update-offer");
+  await page.setViewportSize({ width: 760, height: 600 });
+  check(await updateDialog.evaluate((dialog) => {
+    const notes = dialog.querySelector(".update-notes");
+    const actions = dialog.querySelector(".dialog-actions").getBoundingClientRect();
+    return notes.scrollWidth <= notes.clientWidth && dialog.scrollHeight <= dialog.clientHeight &&
+      actions.bottom <= innerHeight;
+  }), "最小窗口的更新说明不横向溢出，操作按钮完整可见");
+  await capture("update-compact");
+  await page.setViewportSize({ width: 1120, height: 760 });
   check(await page.evaluate(() => {
     const { updateChecks, opened, updateInstalls } = window.__hubTest.state;
     return updateChecks === 1 && !opened && updateInstalls.length === 0;
@@ -1684,8 +1709,8 @@ try {
     "重复触发仅检查一次，新版提示不会覆盖切换确认");
   await page.keyboard.press("Escape");
   await updateDialog.waitFor();
-  check((await updateDialog.innerText()).includes("优化下载进度显示") &&
-    await page.evaluate(() => !window.__hubTest.state.updateInstalls.length && !window.__hubTest.state.switchCalls),
+  await checkReleaseNotes("自动提醒");
+  check(await page.evaluate(() => !window.__hubTest.state.updateInstalls.length && !window.__hubTest.state.switchCalls),
     "返回空闲看板自动展示更新说明，确认前没有下载或切换");
   await capture("update-automatic");
   await page.keyboard.press("Escape");
@@ -1713,6 +1738,12 @@ try {
   check(await checks() === 1 && !await updateDialog.count(), "一天后检查，跳过的版本不再自动弹窗");
   await page.evaluate(() => {
     window.__hubTest.state.offer.version = "1.4.4";
+    window.__hubTest.state.offer.notes = [
+      "1. 查看[说明](https://example.invalid/notes)",
+      "2. 预览![图片](https://example.invalid/image.png)",
+      "",
+      "<button>安装</button><img src='https://example.invalid/raw.png'>",
+    ].join("\n");
     Object.defineProperty(document, "hasFocus", { value: () => false, configurable: true });
     window.dispatchEvent(new Event("blur"));
   });
@@ -1725,6 +1756,11 @@ try {
     window.dispatchEvent(new Event("focus"));
   });
   await nextUpdate.waitFor();
+  const nextNotes = nextUpdate.locator(".update-notes");
+  check(await nextNotes.locator("ol > li").count() === 2 &&
+    (await nextNotes.locator("ol").textContent()) === "查看说明预览图片" &&
+    !await nextNotes.locator("a[href], img, button").count(),
+    "更新说明保留有序列表，不生成外链、图片或原始 HTML 控件");
   check(await checks() === 2, "回到前台可提醒下一个版本，不重复请求");
   await tickUpdates(25 * hour);
   check(await checks() === 2, "弹窗打开期间不替换用户准备安装的版本");

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { version } from "../package.json";
 import { Icon } from "./Icon";
+import { UpdateNotes } from "./UpdateNotes";
 import type { Offer, UpdateControls } from "./useUpdates";
 
 type Progress =
@@ -106,7 +107,7 @@ export function UpdateDialog({
           </button>
         )}
       </header>
-      {offer.notes && <div className="update-notes"><strong>本次更新</strong>{offer.notes}</div>}
+      {offer.notes && <UpdateNotes notes={offer.notes} />}
       {status ? (
         <DownloadStatus status={status} />
       ) : (

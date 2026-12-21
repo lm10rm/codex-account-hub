@@ -21,6 +21,7 @@
   },
   "dependencies": {
     "@tauri-apps/api": "^2.8.0",
+    "marked": "^18.4.2",
     "react": "^19.1.1",
     "react-dom": "^19.1.1"
   },

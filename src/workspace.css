@@ -906,17 +906,59 @@ dialog.hub-panel {
   border-radius: 10px;
   padding: 14px 16px;
   margin: 20px 0 14px;
-  max-height: 32vh;
+  max-height: min(40vh, 320px);
   overflow: auto;
-  white-space: pre-wrap;
   overflow-wrap: anywhere;
   font-size: 13px;
   line-height: 1.75;
 }
-.update-notes strong {
-  display: block;
-  margin-bottom: 5px;
+.update-dialog .update-notes :where(h3, h4, p, ol, ul, blockquote, pre) {
+  margin: 0;
+  color: inherit;
+  font-size: inherit;
+  line-height: inherit;
+}
+.update-dialog .update-notes > h3 {
   color: var(--accent);
+}
+.update-dialog .update-notes > * + * {
+  margin-top: 8px;
+}
+.update-notes :is(ul, ol) {
+  padding-inline-start: 1.6em;
+}
+.update-notes li + li {
+  margin-top: 4px;
+}
+.update-notes li::marker {
+  color: var(--accent);
+}
+.update-notes blockquote {
+  border-left: 3px solid var(--border-strong);
+  padding-left: 10px;
+}
+.update-notes pre {
+  white-space: pre-wrap;
+}
+.update-notes code {
+  background: var(--surface-muted);
+  border-radius: 4px;
+  padding: 1px 4px;
+  font-family: Consolas, monospace;
+  font-size: 0.95em;
+}
+.update-notes hr {
+  border: 0;
+  border-top: 1px solid var(--border);
+}
+.update-notes table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+}
+.update-notes :is(th, td) {
+  border: 1px solid var(--border);
+  padding: 4px 8px;
 }
 .update-dialog .skip-update {
   margin-right: auto;
