@@ -74,7 +74,8 @@ impl ExitController {
             .lock()
             .map_err(|_| ExitError::Failed("无法核对退出确认，请重试".into()))?;
         let previous = pending.take();
-        let initial = discover_processes()?;
+        let mut probe = child_process::DesktopProbe::default();
+        let initial = probe.scan(process_snapshot)?;
         let count = initial.len();
         let app_id = initial
             .first()
@@ -93,7 +94,7 @@ impl ExitController {
                 force_remaining(
                     &permit.observed,
                     initial,
-                    discover_processes,
+                    || probe.scan(process_snapshot),
                     child_process::stop_confirmed_desktop,
                     pause,
                 )?;
@@ -107,7 +108,7 @@ impl ExitController {
                 let remaining = wait_for_exit(
                     count,
                     || {
-                        let processes = discover_processes()?;
+                        let processes = probe.scan(process_snapshot)?;
                         if dialog.is_ok() && processes.iter().any(|p| p.identity == main.identity) {
                             dialog = native_quit::check_dialog(main.pid);
                         }
@@ -134,7 +135,7 @@ impl ExitController {
                 // A missing entry alone is not enough if a known process temporarily
                 // fails its application ID lookup while exiting.
                 for process in &initial {
-                    if child_process::desktop_running(&process.identity)? {
+                    if probe.capture(process.pid)?.as_ref() == Some(&process.identity) {
                         return Err(ExitError::Failed(
                             "无法确认 Codex 已退出，请手动退出后重试".into(),
                         ));
@@ -301,6 +302,11 @@ struct CodexProcess {
 
 #[cfg(windows)]
 fn discover_processes() -> Result<Vec<CodexProcess>, String> {
+    child_process::DesktopProbe::default().scan(process_snapshot)
+}
+
+#[cfg(windows)]
+fn process_snapshot(probe: &mut child_process::DesktopProbe) -> Result<Vec<CodexProcess>, String> {
     use std::mem::size_of;
     use std::os::windows::io::{FromRawHandle, OwnedHandle};
     use windows_sys::Win32::Foundation::{ERROR_NO_MORE_FILES, GetLastError, INVALID_HANDLE_VALUE};
@@ -332,7 +338,7 @@ fn discover_processes() -> Result<Vec<CodexProcess>, String> {
             || executable.eq_ignore_ascii_case("Codex.exe"))
             && let Some(app_id) = application_user_model_id(entry.th32ProcessID)
             && app_id == format!("{}!App", crate::runtime::PACKAGE_FAMILY)
-            && let Some(identity) = child_process::capture_desktop(entry.th32ProcessID)?
+            && let Some(identity) = probe.capture(entry.th32ProcessID)?
             && std::path::Path::new(&identity.image)
                 .parent()
                 .and_then(|d| d.file_name())

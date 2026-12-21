@@ -358,9 +358,13 @@ pub(super) fn request(
 ) -> Result<(), ExitError> {
     quit_if_idle(
         idle,
-        || focus(main),
-        |target| {
+        || {
+            let target = focus(main)?;
+            // Identity checks may have to wait. Check activity again afterwards.
             verify_process(main)?;
+            Ok(target)
+        },
+        |target| {
             check_dialog(main.pid)?;
             // SendInput is global. Check the exact foreground handle last and insert
             // the whole shortcut in one batch. Never target just the last active app.

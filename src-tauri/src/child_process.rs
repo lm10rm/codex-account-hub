@@ -27,8 +27,8 @@ pub struct Record {
 mod win {
     use super::*;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, GetLastError, HANDLE, WAIT_OBJECT_0,
-        WAIT_TIMEOUT,
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, GetLastError, HANDLE,
+        WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::System::JobObjects::*;
     use windows_sys::Win32::System::Threading::*;
@@ -163,21 +163,79 @@ mod win {
         }
     }
 
-    fn recheck_desktop(pid: u32) -> Result<Option<Identity>, ProcessError> {
-        // Other desktop processes can exit as the main process shuts down.
-        // Re-open once without requesting termination rights.
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        inspect(pid)
+    #[derive(Default)]
+    pub(crate) struct DesktopProbe {
+        waits: u32,
     }
 
-    pub fn capture_desktop(pid: u32) -> Result<Option<Identity>, String> {
-        inspect(pid)
-            .or_else(|_| recheck_desktop(pid))
-            .map_err(|e| e.desktop(pid))
+    impl DesktopProbe {
+        const WAIT_MS: u32 = 100;
+        const MAX_WAITS: u32 = 2_000 / Self::WAIT_MS;
+
+        // Share the wait budget across helpers. A Toolhelp snapshot taken before
+        // a wait may miss a newly started instance, so refresh it before use.
+        pub(crate) fn scan<T>(
+            &mut self,
+            mut snapshot: impl FnMut(&mut Self) -> Result<T, String>,
+        ) -> Result<T, String> {
+            loop {
+                let before = self.waits;
+                let result = snapshot(self)?;
+                if self.waits == before {
+                    return Ok(result);
+                }
+            }
+        }
+
+        fn read_identity(
+            &mut self,
+            mut read: impl FnMut() -> Result<Option<Identity>, ProcessError>,
+            mut running: impl FnMut(u32) -> Result<bool, ProcessError>,
+        ) -> Result<Option<Identity>, ProcessError> {
+            // During teardown the image may disappear before the process handle
+            // signals. Wait on that exact handle, never infer exit from error 5.
+            loop {
+                match read() {
+                    Err(ProcessError::Image(ERROR_ACCESS_DENIED))
+                        if self.waits < Self::MAX_WAITS =>
+                    {
+                        self.waits += 1;
+                        if !running(Self::WAIT_MS)? {
+                            return Ok(None);
+                        }
+                    }
+                    result => return result,
+                }
+            }
+        }
+
+        fn inspect(&mut self, pid: u32) -> Result<Option<Identity>, ProcessError> {
+            let Some(handle) = Handle::open(pid, INSPECT)? else {
+                return Ok(None);
+            };
+            self.read_identity(|| handle.live_identity(pid), |ms| handle.running(ms))
+        }
+
+        fn recheck(&mut self, pid: u32) -> Result<Option<Identity>, ProcessError> {
+            // Re-open once without requesting termination rights.
+            self.waits += 1;
+            std::thread::sleep(std::time::Duration::from_millis(Self::WAIT_MS.into()));
+            self.inspect(pid)
+        }
+
+        pub(crate) fn capture(&mut self, pid: u32) -> Result<Option<Identity>, String> {
+            self.inspect(pid)
+                .or_else(|error| match error {
+                    ProcessError::Image(ERROR_ACCESS_DENIED) | ProcessError::Wait(_) => Err(error),
+                    _ if self.waits < Self::MAX_WAITS => self.recheck(pid),
+                    _ => Err(error),
+                })
+                .map_err(|e| e.desktop(pid))
+        }
     }
 
     pub fn desktop_running(identity: &Identity) -> Result<bool, String> {
-        Ok(capture_desktop(identity.pid)?.as_ref() == Some(identity))
+        Ok(DesktopProbe::default().capture(identity.pid)?.as_ref() == Some(identity))
     }
 
     pub fn running(identity: &Identity) -> Result<bool, String> {
@@ -213,7 +271,11 @@ mod win {
 
     pub fn stop_confirmed_desktop(identity: &Identity) -> Result<(), String> {
         stop_verified(identity).or_else(|error| {
-            resolve_desktop_failure(identity, error, recheck_desktop(identity.pid))
+            resolve_desktop_failure(
+                identity,
+                error,
+                DesktopProbe::default().recheck(identity.pid),
+            )
         })
     }
 
@@ -295,6 +357,99 @@ mod win {
         use super::*;
 
         #[test]
+        fn image_denied_until_exit_refreshes_the_snapshot_before_reporting_no_processes() {
+            let mut snapshots = 0;
+            let mut waited = 0;
+            let pids = DesktopProbe::default()
+                .scan(|probe| {
+                    snapshots += 1;
+                    if snapshots == 1 {
+                        let process = probe
+                            .read_identity(
+                                || Err(ProcessError::Image(ERROR_ACCESS_DENIED)),
+                                |ms| {
+                                    waited += ms;
+                                    Ok(waited < 600)
+                                },
+                            )
+                            .unwrap();
+                        assert!(process.is_none());
+                        Ok(vec![])
+                    } else {
+                        // A new instance started while the old helper was exiting.
+                        Ok(vec![456])
+                    }
+                })
+                .unwrap();
+            assert_eq!(waited, 600);
+            assert_eq!(snapshots, 2);
+            assert_eq!(pids, [456]);
+        }
+
+        #[test]
+        fn readable_again_at_the_deadline_keeps_the_live_identity() {
+            let expected = Identity {
+                pid: 123,
+                created: 1,
+                image: "fixture.exe".into(),
+            };
+            let mut attempts = 0;
+            let identity = DesktopProbe::default()
+                .read_identity(
+                    || {
+                        attempts += 1;
+                        if attempts <= DesktopProbe::MAX_WAITS {
+                            Err(ProcessError::Image(ERROR_ACCESS_DENIED))
+                        } else {
+                            Ok(Some(expected.clone()))
+                        }
+                    },
+                    |_| Ok(true),
+                )
+                .unwrap();
+            assert_eq!(identity, Some(expected));
+        }
+
+        #[test]
+        fn persistent_denial_blocks_the_scan_with_one_shared_wait_budget() {
+            let mut waited = 0;
+            let error = DesktopProbe::default()
+                .scan(|probe| {
+                    for pid in [123, 456] {
+                        probe
+                            .read_identity(
+                                || Err(ProcessError::Image(ERROR_ACCESS_DENIED)),
+                                |ms| {
+                                    waited += ms;
+                                    Ok(pid == 456)
+                                },
+                            )
+                            .map_err(|error| error.desktop(pid))?;
+                    }
+                    Ok(())
+                })
+                .unwrap_err();
+            assert_eq!(waited, 2_000);
+            assert!(error.contains("PID 456") && error.contains("Windows 5"));
+        }
+
+        #[test]
+        fn failed_wait_and_other_errors_are_not_proof_of_exit() {
+            let mut probe = DesktopProbe::default();
+            let failure = probe.read_identity(
+                || Err(ProcessError::Image(ERROR_ACCESS_DENIED)),
+                |_| Err(ProcessError::Wait(6)),
+            );
+            assert!(matches!(failure, Err(ProcessError::Wait(6))));
+            for error in [
+                ProcessError::Image(6),
+                ProcessError::CreationTime(ERROR_ACCESS_DENIED),
+            ] {
+                assert!(probe.read_identity(|| Err(error), |_| panic!()).is_err());
+            }
+        }
+
+        #[test]
         fn desktop_errors_do_not_suggest_child_recovery() {
             for error in [
                 ProcessError::Open(5),
@@ -361,7 +516,10 @@ mod tests {
     fn desktop_stop_skips_reused_pids_and_already_exited_processes() {
         tauri::async_runtime::block_on(async {
             let mut child = sleeper();
-            let identity = capture_desktop(child.id().unwrap()).unwrap().unwrap();
+            let identity = DesktopProbe::default()
+                .capture(child.id().unwrap())
+                .unwrap()
+                .unwrap();
             assert!(desktop_running(&identity).unwrap());
 
             let mut wrong_time = identity.clone();
