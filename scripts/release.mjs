@@ -10,9 +10,24 @@ import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const repo = "lm10rm/codex-account-hub";
-const usage = "npm run release [-- --check | --draft | --yes]\n默认在正式发布前询问。--check 仅检查本地，--draft 只生成并核验草稿，--yes 自动正式发布。";
+const usage = `npm run release [-- --check | --draft | --yes | --help]
+npm run release -- --resume vX.Y.Z [--draft | --yes]
+默认在正式发布前询问。--check 仅检查本地，--draft 核验后保留草稿，--yes 自动正式发布。
+--resume 从已有远端标签继续，不推送代码或标签，无需切换分支或清理工作区。`;
+const stableTag = /^v(0|[1-9]\d*)(\.(0|[1-9]\d*)){2}$/;
 const text = (path) => readFileSync(path, "utf8").trim();
 const normalize = (value) => value.replace(/\r\n/g, "\n").trim();
+
+function parseArgs(args) {
+  if (args[0] === "--resume") {
+    const [, resumeTag, mode = ""] = args;
+    if (args.length > 3 || !stableTag.test(resumeTag) || !["", "--draft", "--yes"].includes(mode)) throw new Error(usage);
+    return { resumeTag, mode };
+  }
+  const [mode = ""] = args;
+  if (args.length > 1 || !["", "--check", "--draft", "--yes", "--help"].includes(mode)) throw new Error(usage);
+  return { mode };
+}
 
 function execute(file, args) {
   return execFileSync(file, args, {
@@ -43,9 +58,7 @@ async function confirm() {
   }
 }
 
-function localPlan(dir, git) {
-  if (git("branch", "--show-current") !== "main") throw new Error("请在 main 分支发版。");
-  if (git("status", "--porcelain", "--untracked-files=normal")) throw new Error("工作区有未提交的修改，请先检查并提交。");
+function verifyOrigin(git) {
   for (const flags of [[], ["--push"]]) {
     const url = git("remote", "get-url", ...flags, "--all", "origin");
     if (!["https://github.com/", "git@github.com:", "ssh://git@github.com/"]
@@ -53,39 +66,67 @@ function localPlan(dir, git) {
       throw new Error("origin 必须指向唯一的 GitHub 仓库 " + repo);
     }
   }
-  const read = (name) => text(join(dir, name));
+}
+
+// Both new and resumed releases read metadata from one immutable commit.
+function readPlan(git, sha, expectedTag) {
+  const read = (name) => git("cat-file", "blob", sha + ":" + name);
   const version = JSON.parse(read("package.json")).version;
+  const tag = "v" + version;
+  if (expectedTag && tag !== expectedTag) throw new Error("远端标签 " + expectedTag + " 与提交中的版本号不符。");
   const lock = JSON.parse(read("package-lock.json"));
   const versions = [
     lock.version, lock.packages[""].version, JSON.parse(read("src-tauri/tauri.conf.json")).version,
     read("src-tauri/Cargo.toml").match(/^version = "([^"]+)"/m)?.[1],
     read("src-tauri/Cargo.lock").match(/^name = "codex-account-hub"\s+version = "([^"]+)"/m)?.[1],
   ];
-  if (!/^(0|[1-9]\d*)(\.(0|[1-9]\d*)){2}$/.test(version) || versions.some((v) => v !== version)) {
+  if (typeof version !== "string" || !stableTag.test(tag) || versions.some((v) => v !== version)) {
     throw new Error("请核对 package、Cargo、Tauri 及锁文件的版本号。");
   }
-  const tag = "v" + version;
   const notePath = "docs/releases/" + tag + ".md";
-  if (!git("ls-files", "--", notePath)) throw new Error("请填写并提交 " + notePath);
+  if (!git("ls-tree", "--name-only", sha, "--", notePath)) throw new Error("请填写并提交 " + notePath);
   const notes = normalize(read(notePath));
   if (!notes) throw new Error("更新说明为空：" + notePath);
-  const sha = git("rev-parse", "HEAD");
-  const hasTag = Boolean(git("tag", "--list", tag));
-  if (hasTag && git("rev-parse", "refs/tags/" + tag + "^{}") !== sha) {
-    throw new Error("本地标签 " + tag + " 指向其他提交，已停止。");
-  }
-  return { version, tag, sha, notes, hasTag };
+  return { version, tag, sha, notes };
 }
 
-function remoteTag(git, { tag, sha }) {
+function localTag(git, tag, sha) {
+  const tagObject = git("tag", "--list", "--format=%(objectname)", tag);
+  if (tagObject && tagObject !== sha && git("rev-parse", tagObject + "^{}") !== sha) {
+    throw new Error("本地标签 " + tag + " 指向其他提交，已停止。");
+  }
+  return tagObject;
+}
+
+function localPlan(git) {
+  const hint = "如需续发已推送的版本，请用 npm.cmd run release -- --resume vX.Y.Z。";
+  if (git("branch", "--show-current") !== "main") throw new Error("请在 main 分支发版。" + hint);
+  const sha = git("rev-parse", "HEAD");
+  if (git("status", "--porcelain", "--untracked-files=normal")) {
+    throw new Error("工作区有未提交的修改，请先检查并提交。" + hint);
+  }
+  const plan = readPlan(git, sha);
+  return { ...plan, tagObject: localTag(git, plan.tag, sha) };
+}
+
+function remoteCommit(git, tag) {
   const ref = "refs/tags/" + tag;
   const rows = git("ls-remote", "origin", ref, ref + "^{}");
-  if (!rows) return false;
+  if (!rows) return null;
   const refs = new Map(rows.split(/\r?\n/).map((line) => line.split(/\s+/).reverse()));
-  if ((refs.get(ref + "^{}") ?? refs.get(ref)) !== sha) {
-    throw new Error("远端标签 " + tag + " 指向其他提交，禁止覆盖。");
+  const sha = refs.get(ref + "^{}") ?? refs.get(ref);
+  if (!/^[a-f0-9]{40}$/.test(sha)) throw new Error("无法核对远端标签 " + tag);
+  return sha;
+}
+
+function resumePlan(git, tag) {
+  const sha = remoteCommit(git, tag);
+  if (!sha) throw new Error("远端标签 " + tag + " 不存在，无法续发。");
+  if (!localTag(git, tag, sha)) {
+    // Fetch the objects only, without updating local branches, tags or FETCH_HEAD.
+    git("fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--refmap=", "origin", "refs/tags/" + tag);
   }
-  return true;
+  return readPlan(git, sha, tag);
 }
 
 function checkReleases(gh, tag) {
@@ -100,14 +141,18 @@ function checkReleases(gh, tag) {
   return releases.some((release) => release.tagName === tag);
 }
 
-async function waitForBuild(gh, { tag, sha }, wait, log) {
+function findBuild(gh, { tag, sha }) {
   // Match a tag push, never a PR or a manual build for the same commit.
+  const runs = JSON.parse(gh("run", "list", "--workflow", "windows.yml", "--event", "push",
+    "--commit", sha, "--json", "databaseId,attempt,headBranch,headSha,status,conclusion,url"));
+  return runs.find((item) => item.headBranch === tag && item.headSha === sha);
+}
+
+async function waitForBuild(gh, plan, wait, log) {
   let runId;
   let lastStatus;
   for (let tick = 0; tick < 420; tick++) {
-    const runs = JSON.parse(gh("run", "list", "--workflow", "windows.yml", "--event", "push",
-      "--commit", sha, "--json", "databaseId,headBranch,headSha,status,conclusion,url"));
-    const run = runs.find((item) => item.headBranch === tag && item.headSha === sha);
+    const run = findBuild(gh, plan);
     if (!run && tick >= 12) throw new Error("尚未找到标签构建，请检查 Actions 后重新运行。");
     if (run) {
       runId ??= run.databaseId;
@@ -118,7 +163,7 @@ async function waitForBuild(gh, { tag, sha }, wait, log) {
         if (run.conclusion !== "success") {
           throw new Error("构建未通过：" + run.conclusion + "。请检查 " + run.url + "，修复或重跑后再继续。");
         }
-        return String(runId);
+        return run;
       }
     }
     await wait(10_000);
@@ -151,7 +196,7 @@ function verifyDraft(gh, plan, run, draft) {
     const build = join(temp, "build");
     const files = join(temp, "draft");
     // Use the exact CI artifact that passed the updater's signature and tamper tests.
-    gh("run", "download", run, "--name", "windows-x64", "--dir", build);
+    gh("run", "download", String(run.databaseId), "--name", "windows-x64", "--dir", build);
     gh("release", "download", tag, "--dir", files);
     if (!matches(readdirSync(build)) || !matches(readdirSync(files))) throw new Error("下载的附件列表不符。");
     for (const name of names) {
@@ -174,44 +219,62 @@ function verifyDraft(gh, plan, run, draft) {
   }
 }
 
+function startBuild(git, plan, hasDraft, log) {
+  const { tag, sha, tagObject } = plan;
+  const remote = remoteCommit(git, tag);
+  if (remote) {
+    if (remote !== sha) throw new Error("远端标签 " + tag + " 指向其他提交，禁止覆盖。");
+    return log("远端标签与当前提交一致，继续检查构建和草稿。");
+  }
+  if (hasDraft) throw new Error("已有同名草稿但远端缺少标签，请先核对。");
+  if (!tagObject) git("tag", tag, sha);
+  const target = tagObject || localTag(git, tag, sha);
+  if (!target) throw new Error("无法核对本地标签 " + tag);
+  log("推送 main 和 " + tag);
+  git("push", "--atomic", "--no-follow-tags", "origin", sha + ":refs/heads/main", target + ":refs/tags/" + tag);
+}
+
 export async function release(args, {
-  dir = root, git = (...args) => execute("git", args), gh = cli,
+  git = (...args) => execute("git", args), gh = cli,
   ask = confirm, wait = sleep, log = console.log,
 } = {}) {
-  const [mode = ""] = args;
-  if (args.length > 1 || !["", "--check", "--draft", "--yes", "--help"].includes(mode)) throw new Error(usage);
+  const { mode, resumeTag } = parseArgs(args);
   if (mode === "--help") return log(usage);
 
-  const plan = localPlan(dir, git);
-  const { tag, sha, notes } = plan;
-  log(repo + "  " + tag + "  " + sha + "\n" + notes);
+  verifyOrigin(git);
+  const local = resumeTag ? null : localPlan(git);
+  const tag = resumeTag ?? local.tag;
+  if (local) log(repo + "  " + tag + "  " + local.sha + "\n" + local.notes);
   if (mode === "--check") return log("本地检查通过。未连接远端或创建标签。");
 
   const permission = gh("repo", "view", repo, "--json", "viewerPermission", "--jq", ".viewerPermission");
   if (!["ADMIN", "MAINTAIN", "WRITE"].includes(permission)) throw new Error("请用有仓库写入权限的 GitHub 账号登录。");
   const hasDraft = checkReleases(gh, tag);
-  if (remoteTag(git, plan)) {
-    log("远端标签与当前提交一致，继续检查构建和草稿。");
-  } else {
-    if (hasDraft) throw new Error("已有同名草稿但远端缺少标签，请先核对。");
-    if (!plan.hasTag) git("tag", tag, sha);
-    log("推送 main 和 " + tag);
-    git("push", "--atomic", "--no-follow-tags", "origin", sha + ":refs/heads/main", "refs/tags/" + tag);
-  }
+  const plan = local ?? resumePlan(git, tag);
+  if (resumeTag) log("继续发布 " + repo + "  " + tag + "  " + plan.sha + "\n" + plan.notes);
+  else startBuild(git, plan, hasDraft, log);
 
+  const resumeCommand = "npm.cmd run release -- --resume " + tag;
+  log("中断后可运行 " + resumeCommand);
   const run = await waitForBuild(gh, plan, wait, log);
   const draft = draftSnapshot(gh, tag);
   const hash = verifyDraft(gh, plan, run, draft);
   log("已核对四个附件及 CI 验签产物。SHA-256  " + hash);
-  log("发布草稿 " + tag + "\n" + draft.body);
+  log("发布草稿 " + tag + "  " + plan.sha.slice(0, 12) + "\n" + draft.body);
   if (mode === "--draft" || (mode !== "--yes" && !await ask())) {
-    return log("已保留草稿。重新运行 npm run release 可继续发布。");
+    return log("已保留草稿。继续发布请运行 " + resumeCommand);
   }
 
-  // CI and the confirmation prompt can both take a while. Revalidate the exact release.
-  if (localPlan(dir, git).sha !== sha || !remoteTag(git, plan) || !checkReleases(gh, tag) ||
+  // Development may have moved on. Only the pinned remote release must be unchanged.
+  verifyOrigin(git);
+  const current = findBuild(gh, plan);
+  if (!current || current.databaseId !== run.databaseId || current.attempt !== run.attempt ||
+      current.status !== "completed" || current.conclusion !== "success") {
+    throw new Error("构建已变化，取消发布。请重新核对。");
+  }
+  if (remoteCommit(git, tag) !== plan.sha || !checkReleases(gh, tag) ||
       JSON.stringify(draftSnapshot(gh, tag)) !== JSON.stringify(draft)) {
-    throw new Error("提交、标签或草稿已变化，取消发布。请重新运行并核对。");
+    throw new Error("远端标签或草稿已变化，取消发布。请重新运行并核对。");
   }
   gh("release", "edit", tag, "--tag", tag, "--verify-tag", "--draft=false", "--latest");
   log("已发布 https://github.com/" + repo + "/releases/tag/" + tag);

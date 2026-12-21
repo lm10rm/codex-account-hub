@@ -56,13 +56,14 @@ function fixture(t) {
     assets: Object.keys(files).map((name, i) => ({ name, id: i + 1, size: files[name].length })),
   };
   const state = {
-    pushes: 0, ghCalls: 0, edits: 0, polls: 0, questions: 0, verdict: "success",
+    pushes: 0, ghCalls: 0, edits: 0, polls: 0, questions: 0, verdict: "success", attempt: 1,
     otherReleases: [], files, draft, overrides: {}, sha, git, write, permission: "WRITE",
   };
   const options = {
-    dir, log() {}, wait: async () => {}, ask: async () => { state.questions++; return false; },
+    log() {}, wait: async () => {}, ask: async () => { state.questions++; return false; },
     git(...args) {
       if (args[0] === "remote" && args[1] === "get-url") return repo + ".git";
+      if (args[0] === "ls-remote" && state.remoteSha) return state.remoteSha + "\trefs/tags/" + tag;
       if (args[0] === "push") {
         assert.ok(args.includes("--atomic"));
         state.pushes++;
@@ -78,12 +79,12 @@ function fixture(t) {
         case "run list": {
           assert.equal(args[args.indexOf("--commit") + 1], sha);
           assert.equal(args[args.indexOf("--event") + 1], "push");
-          const matched = { headBranch: tag, headSha: sha, databaseId: 42, status: "completed", conclusion: state.verdict };
+          const matched = { headBranch: tag, headSha: sha, databaseId: 42, attempt: state.attempt, status: "completed", conclusion: state.verdict };
           state.polls++;
           return JSON.stringify([
             { ...matched, headBranch: "other-tag", databaseId: 40 },
             { ...matched, headSha: "other-commit", databaseId: 41 },
-            ...(state.polls === 1 ? [] : [{ ...matched, status: state.polls === 2 ? "queued" : "completed" }]),
+            ...(state.noBuild || state.polls === 1 ? [] : [{ ...matched, status: state.polls === 2 ? "queued" : "completed" }]),
           ]);
         }
         case "release view": assert.equal(args[2], tag); return JSON.stringify(draft);
@@ -115,6 +116,9 @@ test("local checks and invalid flags never contact GitHub or create a tag", asyn
   await f.run(["--check"]);
   await assert.rejects(f.run(["--draft", "--yes"]), /npm run release/);
   await assert.rejects(f.run(["--typo"]), /npm run release/);
+  for (const args of [[], ["1.4.1"], ["v1.4"], ["v01.4.1"], [tag + "-rc"], [tag, "--check"], [tag, "--draft", "--yes"]]) {
+    await assert.rejects(f.run(["--resume", ...args]), /npm run release/);
+  }
   f.write("other", "uncommitted");
   await assert.rejects(f.run(["--yes"]), /未提交/);
   f.write("src-tauri/Cargo.toml", 'version = "1.4.0"');
@@ -124,6 +128,104 @@ test("local checks and invalid flags never contact GitHub or create a tag", asyn
   assert.equal(f.git("tag"), "");
   assert.equal(f.ghCalls, 0);
   assert.equal(f.pushes, 0);
+});
+
+test("new commits during CI and uncommitted edits at confirmation leave the original release pinned", async (t) => {
+  const f = fixture(t);
+  await f.run([], {
+    wait: async () => {
+      if (f.polls !== 1) return;
+      f.write("package.json", JSON.stringify({ version: "1.4.2" }));
+      f.git("add", "package.json");
+      f.git("commit", "-m", "start next version");
+      f.git("switch", "-c", "next");
+    },
+    ask: async () => {
+      f.write("docs/releases/" + tag + ".md", "work in progress");
+      f.write("untracked", "keep");
+      return true;
+    },
+  });
+  assert.equal(f.edits, 1);
+  assert.equal(f.pushes, 1);
+  assert.equal(f.git("branch", "--show-current"), "next");
+  assert.notEqual(f.git("rev-parse", "HEAD"), f.sha);
+  assert.match(f.git("status", "--porcelain"), /untracked/);
+  for (const ref of ["refs/heads/main", "refs/tags/" + tag]) {
+    assert.equal(f.git("ls-remote", "origin", ref), f.sha + "\t" + ref);
+  }
+});
+
+test("resume uses the remote tag's metadata on a dirty branch without a local tag or a push", async (t) => {
+  const f = fixture(t);
+  f.git("push", "origin", "HEAD:refs/tags/" + tag);
+  f.git("switch", "-c", "next");
+  f.write("package.json", JSON.stringify({ version: "1.4.2" }));
+  f.git("add", "package.json");
+  f.git("commit", "-m", "next version");
+  f.write("docs/releases/" + tag + ".md", "local changes");
+  f.git("add", ".");
+  f.write("package-lock.json", "unfinished");
+  const snapshot = () => ({
+    head: f.git("rev-parse", "HEAD"), branch: f.git("branch", "--show-current"), tags: f.git("tag"),
+    staged: f.git("diff", "--cached"), unstaged: f.git("diff"),
+  });
+  const before = snapshot();
+  const output = [];
+  await f.run(["--resume", tag], { log: (s) => output.push(s) });
+  assert.equal(f.questions, 1);
+  assert.equal(f.edits, 0);
+  assert.ok(output.at(-1).includes("--resume " + tag));
+  await f.run(["--resume", tag, "--draft"]);
+  assert.equal(f.edits, 0);
+  await f.run(["--resume", tag, "--yes"]);
+  assert.equal(f.questions, 1);
+  assert.equal(f.edits, 1);
+  await assert.rejects(f.run(["--resume", tag]), /已发布/);
+  assert.equal(f.edits, 1);
+  assert.equal(f.pushes, 0);
+  assert.deepEqual(snapshot(), before);
+});
+
+test("resume never creates missing tags and rejects a tag that disagrees with its version", async (t) => {
+  const f = fixture(t);
+  await assert.rejects(f.run(["--resume", tag]), /不存在/);
+  f.git("push", "origin", "HEAD:refs/tags/v1.4.2");
+  await assert.rejects(f.run(["--resume", "v1.4.2"]), /版本号不符/);
+  assert.equal(f.git("tag"), "");
+  assert.equal(f.pushes, 0);
+  assert.equal(f.polls, 0);
+  assert.equal(f.edits, 0);
+});
+
+test("resume requires a successful matching tag build and its draft", async (t) => {
+  const f = fixture(t);
+  f.git("tag", tag);
+  f.git("push", "origin", "refs/tags/" + tag);
+  f.noBuild = true;
+  await assert.rejects(f.run(["--resume", tag, "--yes"]), /尚未找到标签构建/);
+  f.noBuild = false;
+  f.verdict = "failure";
+  await assert.rejects(f.run(["--resume", tag, "--yes"]), /构建未通过/);
+  f.verdict = "success";
+  f.draft.tagName = "v1.4.2";
+  await assert.rejects(f.run(["--resume", tag, "--yes"]), /找不到对应的正式版草稿/);
+  assert.equal(f.pushes, 0);
+  assert.equal(f.edits, 0);
+});
+
+test("resuming a draft rejects changed tags, repeated builds and newer releases after approval", async (t) => {
+  const f = fixture(t);
+  f.git("tag", "-a", tag, "-m", "annotated");
+  await f.run(["--draft"]);
+  const resume = (change) => f.run(["--resume", tag], { ask: async () => { change(); return true; } });
+  await assert.rejects(resume(() => { f.remoteSha = "a".repeat(40); }), /远端标签或草稿已变化/);
+  await assert.rejects(f.run(["--resume", tag]), /本地标签/);
+  f.remoteSha = undefined;
+  await assert.rejects(resume(() => { f.attempt++; }), /构建已变化/);
+  await assert.rejects(resume(() => { f.otherReleases.push({ tagName: "v1.4.2" }); }), /更新的正式版/);
+  assert.equal(f.pushes, 1);
+  assert.equal(f.edits, 0);
 });
 
 test("default decline retains draft, rerun confirms the same commit without pushing again", async (t) => {
